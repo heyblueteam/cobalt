@@ -1,7 +1,6 @@
 package deploy
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/heyblueteam/cobalt/internal/server/caddy"
@@ -37,10 +35,15 @@ type dataPlaneResult struct {
 // dataPlaneProbeTimeout bounds a single scheme's probe (plaintext or TLS).
 const dataPlaneProbeTimeout = 5 * time.Second
 
-// caddyHTTPSAddress is Caddy's service address on the cobalt stack network.
-// Dialing it directly keeps the probe off the public DNS/Cloudflare path while
-// the request URL supplies the project domain for both HTTP Host and TLS SNI.
-const caddyHTTPSAddress = "caddy:443"
+// caddyHTTPAddress and caddyHTTPSAddress are Caddy's service addresses on the
+// cobalt stack network. Dialing them directly keeps the probe off the public
+// DNS/Cloudflare path while the request URL supplies the project domain for
+// the HTTP Host (and TLS SNI). Variables so tests can point them at a local
+// server.
+var (
+	caddyHTTPAddress  = "caddy:80"
+	caddyHTTPSAddress = "caddy:443"
+)
 
 // probeDataPlane issues a real HTTP request through Caddy's own listener, with
 // Host set to the project's domain, and reports the X-Cobalt-Deployment header
@@ -56,27 +59,25 @@ const caddyHTTPSAddress = "caddy:443"
 //   - Standalone, Caddy listens on :443 and terminates TLS itself (and may
 //     run an :80→:443 redirect vhost).
 //
-// It first issues a hand-built plaintext request on :80 (single, exact Host
-// header so the project's host matcher matches — busybox tooling can't be
-// trusted to set Host cleanly otherwise). If :80 is closed, or answers only
-// with Caddy's own HTTPS redirect (the standalone case, recognised as a 3xx
-// carrying no deployment header), it falls back to an HTTPS probe on :443.
+// It first issues a plaintext request on :80 with the project's domain as
+// Host. If :80 is closed, or answers only with Caddy's own HTTPS redirect (the
+// standalone case, recognised as a 3xx carrying no deployment header), it
+// falls back to an HTTPS probe on :443. Both requests come from the daemon's
+// own HTTP client, which keeps the connection open until the response arrives.
 //
 // Returns an error only when neither scheme yields an HTTP response (Caddy
 // unreachable). Any HTTP answer — even a 502 — is a successful probe.
-func probeDataPlane(ctx context.Context, p ReadinessProber, domain string) (dataPlaneResult, error) {
-	return probeDataPlaneAt(ctx, p, domain, caddyHTTPSAddress)
+func probeDataPlane(ctx context.Context, _ ReadinessProber, domain string) (dataPlaneResult, error) {
+	return probeDataPlaneAt(ctx, domain, caddyHTTPAddress, caddyHTTPSAddress)
 }
 
-func probeDataPlaneAt(ctx context.Context, p ReadinessProber, domain, httpsAddress string) (dataPlaneResult, error) {
+func probeDataPlaneAt(ctx context.Context, domain, httpAddress, httpsAddress string) (dataPlaneResult, error) {
 	if !isProbableHostname(domain) {
 		return dataPlaneResult{}, fmt.Errorf("data-plane probe: refusing to probe implausible host %q", domain)
 	}
-	container := resolveCaddyContainer(ctx, p)
 
-	// 1) plaintext :80 — the tunnel topology, and the one we can build a
-	//    clean single-Host request for.
-	if res, ok := probePlaintext(ctx, p, container, domain); ok {
+	// 1) plaintext :80 — the tunnel topology.
+	if res, ok := probePlaintext(ctx, domain, httpAddress); ok {
 		return res, nil
 	}
 	// 2) https :443 — the standalone topology.
@@ -87,29 +88,19 @@ func probeDataPlaneAt(ctx context.Context, p ReadinessProber, domain, httpsAddre
 		"data-plane probe: caddy did not answer on :80 or :443 for host %q", domain)
 }
 
-// probePlaintext sends a raw HTTP/1.1 request to Caddy's :80 listener via nc
-// (the same busybox tool probeTCP relies on), giving us exact control over the
-// Host header. Returns ok=false when :80 is closed/unanswered, or when the
-// only answer is Caddy's own HTTPS redirect (no deployment header) — both of
-// which mean "ask :443 instead".
-func probePlaintext(ctx context.Context, p ReadinessProber, container, domain string) (dataPlaneResult, bool) {
-	probeCtx, cancel := context.WithTimeout(ctx, dataPlaneProbeTimeout)
-	defer cancel()
-	// printf with the domain as an *argument* (not in the format string), so a
-	// hostname can't smuggle format directives; isProbableHostname already
-	// bounds it to a safe charset for the surrounding single-quotes.
-	script := fmt.Sprintf(
-		`printf 'GET / HTTP/1.1\r\nHost: %%s\r\nConnection: close\r\n\r\n' '%s' | nc -w 3 localhost 80`,
-		domain,
-	)
-	var stdout bytes.Buffer
-	// nc exits non-zero on connection refused; decide on parsed output rather
-	// than its exit code.
-	_ = p.Exec(probeCtx, container, []string{"sh", "-c", script}, &stdout, io.Discard)
-
-	res, parsed := parseHTTPHead(stdout.String())
-	if !parsed {
-		return dataPlaneResult{}, false // :80 closed / nc failed → try TLS
+// probePlaintext probes Caddy's :80 listener directly from the daemon. Returns
+// ok=false when :80 is closed/unanswered, or when the only answer is Caddy's
+// own HTTPS redirect (no deployment header) — both of which mean "ask :443
+// instead".
+//
+// The request must stay open until Caddy answers. A client that half-closes
+// after writing the request (as `printf ... | nc` does) makes Caddy cancel the
+// proxied request, so a project route answers an empty 200 without the
+// deployment header and the cutover can never be confirmed.
+func probePlaintext(ctx context.Context, domain, address string) (dataPlaneResult, bool) {
+	res, ok := probeHTTP(ctx, "http", domain, address, nil)
+	if !ok {
+		return dataPlaneResult{}, false
 	}
 	if res.Served == "" && isRedirect(res.Status) {
 		// Standalone's :80→:443 redirect vhost: a 3xx with no project header.
@@ -125,6 +116,15 @@ func probePlaintext(ctx context.Context, p ReadinessProber, container, domain st
 // domain as the request host and TLS SNI. Using https://localhost here would
 // make Caddy reject the handshake before it could return an HTTP response.
 func probeHTTPS(ctx context.Context, domain, address string) (dataPlaneResult, bool) {
+	return probeHTTP(ctx, "https", domain, address, &tls.Config{
+		ServerName:         domain,
+		InsecureSkipVerify: true, //nolint:gosec // Same trust model as the former wget --no-check-certificate probe.
+	})
+}
+
+// probeHTTP sends one GET for domain to address over scheme, without
+// following redirects, and reports the status and deployment header.
+func probeHTTP(ctx context.Context, scheme, domain, address string, tlsConfig *tls.Config) (dataPlaneResult, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, dataPlaneProbeTimeout)
 	defer cancel()
 
@@ -133,10 +133,7 @@ func probeHTTPS(ctx context.Context, domain, address string) (dataPlaneResult, b
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, address)
 		},
-		TLSClientConfig: &tls.Config{
-			ServerName:         domain,
-			InsecureSkipVerify: true, //nolint:gosec // Same trust model as the former wget --no-check-certificate probe.
-		},
+		TLSClientConfig:   tlsConfig,
 		DisableKeepAlives: true,
 	}
 	defer transport.CloseIdleConnections()
@@ -146,7 +143,7 @@ func probeHTTPS(ctx context.Context, domain, address string) (dataPlaneResult, b
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "https://"+domain+"/", nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, scheme+"://"+domain+"/", nil)
 	if err != nil {
 		return dataPlaneResult{}, false
 	}
@@ -161,53 +158,6 @@ func probeHTTPS(ctx context.Context, domain, address string) (dataPlaneResult, b
 		Served: resp.Header.Get(caddy.DeploymentHeader),
 		Status: resp.StatusCode,
 	}, true
-}
-
-// parseHTTPHead scans a raw plaintext response for the first HTTP status line
-// and the X-Cobalt-Deployment header, stopping at the first blank line (end of
-// headers). parsed is false when no HTTP status line is present.
-func parseHTTPHead(raw string) (res dataPlaneResult, parsed bool) {
-	for _, rawLine := range strings.Split(raw, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			if parsed {
-				break // end of header block
-			}
-			continue
-		}
-		if !parsed && strings.HasPrefix(line, "HTTP/") {
-			res.Status = parseStatusCode(line)
-			parsed = true
-			continue
-		}
-		if parsed {
-			if name, val, ok := splitHeader(line); ok &&
-				strings.EqualFold(name, caddy.DeploymentHeader) {
-				res.Served = val
-			}
-		}
-	}
-	return res, parsed
-}
-
-// parseStatusCode pulls the numeric code out of a status line like
-// "HTTP/1.1 502 Bad Gateway". Returns 0 if it can't.
-func parseStatusCode(statusLine string) int {
-	fields := strings.Fields(statusLine)
-	if len(fields) < 2 {
-		return 0
-	}
-	n, _ := strconv.Atoi(fields[1])
-	return n
-}
-
-// splitHeader splits "Name: value" into its parts.
-func splitHeader(line string) (name, value string, ok bool) {
-	i := strings.IndexByte(line, ':')
-	if i < 0 {
-		return "", "", false
-	}
-	return strings.TrimSpace(line[:i]), strings.TrimSpace(line[i+1:]), true
 }
 
 func isRedirect(status int) bool { return status >= 300 && status < 400 }
@@ -321,8 +271,8 @@ func waitDataPlaneServing(
 }
 
 // isProbableHostname reports whether s is a plausible DNS hostname — letters,
-// digits, dot, hyphen only. Used to keep the probe's shell command injection-
-// free; anything outside this charset is refused rather than escaped.
+// digits, dot, hyphen only. The domain becomes the probe's URL host, so
+// anything outside this charset is refused rather than escaped.
 func isProbableHostname(s string) bool {
 	if s == "" || len(s) > 253 {
 		return false
