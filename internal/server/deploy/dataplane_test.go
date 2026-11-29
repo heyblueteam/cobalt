@@ -5,85 +5,18 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/heyblueteam/cobalt/internal/server/caddy"
 	"github.com/heyblueteam/cobalt/internal/server/cobaltfile"
 	"github.com/heyblueteam/cobalt/internal/server/store"
 )
-
-func TestParseHTTPHead(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name       string
-		raw        string
-		wantParsed bool
-		wantStatus int
-		wantServed string
-	}{
-		{
-			name:       "nc plaintext 200 with header",
-			raw:        "HTTP/1.1 200 OK\r\nServer: Caddy\r\nX-Cobalt-Deployment: 114\r\nContent-Length: 0\r\n\r\n",
-			wantParsed: true, wantStatus: 200, wantServed: "114",
-		},
-		{
-			name:       "gateway 502 carries no header (dead upstream)",
-			raw:        "HTTP/1.1 502 Bad Gateway\r\nServer: Caddy\r\n\r\n",
-			wantParsed: true, wantStatus: 502, wantServed: "",
-		},
-		{
-			name:       "indented response lines",
-			raw:        "Connecting to localhost:443\n  HTTP/1.1 200 OK\n  Server: Caddy\n  X-Cobalt-Deployment: 207\n\n",
-			wantParsed: true, wantStatus: 200, wantServed: "207",
-		},
-		{
-			name:       "header name is case-insensitive",
-			raw:        "HTTP/1.1 200 OK\r\nx-cobalt-deployment: 9\r\n\r\n",
-			wantParsed: true, wantStatus: 200, wantServed: "9",
-		},
-		{
-			name:       "standalone redirect: 3xx, no header",
-			raw:        "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://app.example.com/\r\n\r\n",
-			wantParsed: true, wantStatus: 308, wantServed: "",
-		},
-		{
-			name:       "header after blank line is ignored (body, not head)",
-			raw:        "HTTP/1.1 200 OK\r\n\r\nX-Cobalt-Deployment: 5\r\n",
-			wantParsed: true, wantStatus: 200, wantServed: "",
-		},
-		{
-			name:       "no HTTP response (connection refused)",
-			raw:        "nc: bad address 'localhost'\n",
-			wantParsed: false,
-		},
-		{
-			name:       "empty",
-			raw:        "",
-			wantParsed: false,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			res, parsed := parseHTTPHead(tc.raw)
-			if parsed != tc.wantParsed {
-				t.Fatalf("parsed: got %v, want %v", parsed, tc.wantParsed)
-			}
-			if !parsed {
-				return
-			}
-			if res.Status != tc.wantStatus {
-				t.Errorf("status: got %d, want %d", res.Status, tc.wantStatus)
-			}
-			if res.Served != tc.wantServed {
-				t.Errorf("served: got %q, want %q", res.Served, tc.wantServed)
-			}
-		})
-	}
-}
 
 func TestIsProbableHostname(t *testing.T) {
 	t.Parallel()
@@ -101,35 +34,50 @@ func TestIsProbableHostname(t *testing.T) {
 	}
 }
 
-// fakeDataPlaneProber stands in for *docker.Client in waitDataPlaneServing
-// tests. It answers the :80 plaintext path with a canned HTTP response.
-type fakeDataPlaneProber struct {
-	plaintextResp     string // written to stdout for the nc path; "" + err => :80 closed
-	plaintextByDomain map[string]string
-	plaintextErr      error
-	probedDomains     []string
-}
+// noExecProber satisfies ReadinessProber for waitDataPlaneServing. The
+// data-plane probe runs from the daemon itself, so it must never exec.
+type noExecProber struct{}
 
-func (f *fakeDataPlaneProber) FindContainerByLabel(context.Context, string) (string, error) {
+func (noExecProber) FindContainerByLabel(context.Context, string) (string, error) {
 	return "cobalt-caddy", nil
 }
 
-func (f *fakeDataPlaneProber) Exec(_ context.Context, _ string, cmd []string, stdout, _ io.Writer) error {
-	if len(cmd) > 0 && cmd[0] == "sh" { // plaintext :80 path
-		response := f.plaintextResp
-		for domain, domainResponse := range f.plaintextByDomain {
-			if strings.Contains(cmd[2], "'"+domain+"'") {
-				f.probedDomains = append(f.probedDomains, domain)
-				response = domainResponse
-				break
-			}
-		}
-		if response != "" {
-			_, _ = io.WriteString(stdout, response)
-		}
-		return f.plaintextErr
+func (noExecProber) Exec(context.Context, string, []string, io.Writer, io.Writer) error {
+	return errors.New("unexpected exec: the data-plane probe runs from the daemon")
+}
+
+// answer is a canned router reply: a status plus the deployment header ("" = none).
+type answer struct {
+	status int
+	served string
+}
+
+// fakeCaddy answers plaintext probes by Host and records which hosts it saw.
+type fakeCaddy struct {
+	mu       sync.Mutex
+	byHost   map[string]answer
+	fallback answer
+	probed   []string
+}
+
+func (f *fakeCaddy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.probed = append(f.probed, r.Host)
+	a, ok := f.byHost[r.Host]
+	if !ok {
+		a = f.fallback
 	}
-	return errors.New("unexpected exec command")
+	f.mu.Unlock()
+	if a.served != "" {
+		w.Header().Set(caddy.DeploymentHeader, a.served)
+	}
+	w.WriteHeader(a.status)
+}
+
+func (f *fakeCaddy) probedHosts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.probed...)
 }
 
 type fakeDomainLister struct {
@@ -141,12 +89,28 @@ func (f fakeDomainLister) ListPrimaryDomainsForProject(context.Context, int64) (
 	return f.domains, f.err
 }
 
-func resp(status, served string) string {
-	head := "HTTP/1.1 " + status + "\r\nServer: Caddy\r\n"
-	if served != "" {
-		head += "X-Cobalt-Deployment: " + served + "\r\n"
+// closedAddress returns a loopback address with nothing listening on it.
+func closedAddress(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return head + "\r\n"
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// useFakeCaddy points the daemon's :80 probe at f and leaves :443 closed.
+// Not safe for parallel tests: it swaps package-level addresses.
+func useFakeCaddy(t *testing.T, f *fakeCaddy) {
+	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	origHTTP, origHTTPS := caddyHTTPAddress, caddyHTTPSAddress
+	caddyHTTPAddress = strings.TrimPrefix(srv.URL, "http://")
+	caddyHTTPSAddress = closedAddress(t)
+	t.Cleanup(func() { caddyHTTPAddress, caddyHTTPSAddress = origHTTP, origHTTPS })
 }
 
 func TestWaitDataPlaneServing(t *testing.T) {
@@ -169,49 +133,50 @@ func TestWaitDataPlaneServing(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		prober    *fakeDataPlaneProber
+		caddy     *fakeCaddy
 		cf        *cobaltfile.Cobaltfile
 		domains   []string
 		wantErr   bool
 		errSubstr string
 	}{
 		{
-			name:   "router serves new deployment → pass",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("200 OK", "5")},
-			cf:     container, domains: []string{"api.example.com"},
+			name:  "router serves new deployment → pass",
+			caddy: &fakeCaddy{fallback: answer{200, "5"}},
+			cf:    container, domains: []string{"api.example.com"},
 		},
 		{
-			name:   "router 502s on dead upstream → hard fail (the incident)",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("502 Bad Gateway", "")},
-			cf:     container, domains: []string{"api.example.com"},
+			name:  "router 502s on dead upstream → hard fail (the incident)",
+			caddy: &fakeCaddy{fallback: answer{502, ""}},
+			cf:    container, domains: []string{"api.example.com"},
 			wantErr: true, errSubstr: "never converged",
 		},
 		{
-			name:   "router still serves old deployment → hard fail",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("200 OK", "3")},
-			cf:     container, domains: []string{"api.example.com"},
+			name:  "router still serves old deployment → hard fail",
+			caddy: &fakeCaddy{fallback: answer{200, "3"}},
+			cf:    container, domains: []string{"api.example.com"},
 			wantErr: true, errSubstr: "never converged",
 		},
 		{
-			name:   "probe inconclusive (no deployment header) → soft pass",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("200 OK", "")},
-			cf:     container, domains: []string{"api.example.com"},
+			name:  "probe inconclusive (no deployment header) → soft pass",
+			caddy: &fakeCaddy{fallback: answer{200, ""}},
+			cf:    container, domains: []string{"api.example.com"},
 		},
 		{
-			name:   "static web type → skipped, no probe",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("502 Bad Gateway", "")},
-			cf:     static, domains: []string{"api.example.com"},
+			name:  "static web type → skipped, no probe",
+			caddy: &fakeCaddy{fallback: answer{502, ""}},
+			cf:    static, domains: []string{"api.example.com"},
 		},
 		{
-			name:   "no domains → skipped",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("502 Bad Gateway", "")},
-			cf:     container, domains: nil,
+			name:  "no domains → skipped",
+			caddy: &fakeCaddy{fallback: answer{502, ""}},
+			cf:    container, domains: nil,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			useFakeCaddy(t, tc.caddy)
 			st := fakeDomainLister{domains: tc.domains}
-			err := waitDataPlaneServing(context.Background(), tc.prober, st, project, dep, tc.cf, log, io.Discard)
+			err := waitDataPlaneServing(context.Background(), noExecProber{}, st, project, dep, tc.cf, log, io.Discard)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("want error, got nil")
@@ -232,22 +197,23 @@ func TestWaitDataPlaneServing_InconclusiveDomain_TriesNextDomain(t *testing.T) {
 	container := &cobaltfile.Cobaltfile{Services: map[string]cobaltfile.Service{
 		"web": {Type: cobaltfile.TypeContainer, Port: 3000},
 	}}
-	prober := &fakeDataPlaneProber{plaintextByDomain: map[string]string{
-		"legacy.example.com": resp("200 OK", ""),
-		"api.example.com":    resp("200 OK", "5"),
+	fc := &fakeCaddy{byHost: map[string]answer{
+		"legacy.example.com": {200, ""},
+		"api.example.com":    {200, "5"},
 	}}
+	useFakeCaddy(t, fc)
 	st := fakeDomainLister{domains: []string{"legacy.example.com", "api.example.com"}}
 	project := store.Project{ID: 1, Name: "api"}
 	dep := store.Deployment{Number: 5}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	err := waitDataPlaneServing(context.Background(), prober, st, project, dep, container, log, io.Discard)
+	err := waitDataPlaneServing(context.Background(), noExecProber{}, st, project, dep, container, log, io.Discard)
 	if err != nil {
 		t.Fatalf("waitDataPlaneServing: %v", err)
 	}
-	if len(prober.probedDomains) != 2 || prober.probedDomains[0] != "legacy.example.com" ||
-		prober.probedDomains[1] != "api.example.com" {
-		t.Fatalf("probed domains = %v, want both domains in order", prober.probedDomains)
+	got := fc.probedHosts()
+	if len(got) != 2 || got[0] != "legacy.example.com" || got[1] != "api.example.com" {
+		t.Fatalf("probed domains = %v, want both domains in order", got)
 	}
 }
 
@@ -266,10 +232,12 @@ func TestProbeDataPlaneHTTPSFallbackUsesProjectDomainForHostAndSNI(t *testing.T)
 	defer server.Close()
 
 	address := strings.TrimPrefix(server.URL, "https://")
-	prober := &fakeDataPlaneProber{
-		plaintextResp: resp("308 Permanent Redirect", ""),
-	}
-	result, err := probeDataPlaneAt(context.Background(), prober, "api.blue.app", address)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://"+r.Host+"/", http.StatusPermanentRedirect)
+	}))
+	defer redirect.Close()
+	httpAddress := strings.TrimPrefix(redirect.URL, "http://")
+	result, err := probeDataPlaneAt(context.Background(), "api.blue.app", httpAddress, address)
 	if err != nil {
 		t.Fatalf("probeDataPlaneAt: %v", err)
 	}
@@ -283,4 +251,87 @@ func TestProbeDataPlaneHTTPSFallbackUsesProjectDomainForHostAndSNI(t *testing.T)
 	if got.sni != "api.blue.app" {
 		t.Errorf("SNI = %q, want api.blue.app", got.sni)
 	}
+}
+
+func TestProbeDataPlaneFallsBackToHTTPSWhenPlaintextIsClosed(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(caddy.DeploymentHeader, "12")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	result, err := probeDataPlaneAt(context.Background(), "api.blue.app",
+		closedAddress(t), strings.TrimPrefix(server.URL, "https://"))
+	if err != nil {
+		t.Fatalf("probeDataPlaneAt: %v", err)
+	}
+	if result.Status != http.StatusOK || result.Served != "12" {
+		t.Fatalf("result = %+v, want status 200 served 12", result)
+	}
+}
+
+func TestProbeDataPlaneErrorsWhenNeitherListenerAnswers(t *testing.T) {
+	t.Parallel()
+	if _, err := probeDataPlaneAt(context.Background(), "api.blue.app", closedAddress(t), closedAddress(t)); err == nil {
+		t.Fatal("want error when :80 and :443 are both closed")
+	}
+}
+
+// slowProxy behaves like Caddy's reverse_proxy in front of a slow upstream:
+// the deployment header is only written if the request is still alive when
+// the upstream answers. A client that half-closes its side cancels the
+// request first, and the router then answers an empty 200 with no header.
+func slowProxy(served string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		w.Header().Set(caddy.DeploymentHeader, served)
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// Regression: the plaintext probe used to pipe a request into `nc`, which
+// half-closes after writing. Through a proxied route that cancelled the
+// request, so every probe was inconclusive and old web generations were never
+// confirmed for retirement.
+func TestProbePlaintextWaitsForProxiedAnswer(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(slowProxy("41"))
+	t.Cleanup(server.Close) // outlives the parallel subtests
+	address := strings.TrimPrefix(server.URL, "http://")
+
+	t.Run("half-closed request loses the header", func(t *testing.T) {
+		t.Parallel()
+		conn, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: api.blue.app\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		raw, _ := io.ReadAll(conn)
+		if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(caddy.DeploymentHeader)) {
+			t.Fatalf("half-closed request unexpectedly got the deployment header: %q", raw)
+		}
+	})
+
+	t.Run("daemon probe gets the header", func(t *testing.T) {
+		t.Parallel()
+		res, ok := probePlaintext(context.Background(), "api.blue.app", address)
+		if !ok {
+			t.Fatal("probePlaintext: no answer")
+		}
+		if res.Status != http.StatusOK || res.Served != "41" {
+			t.Fatalf("result = %+v, want status 200 served 41", res)
+		}
+	})
 }
