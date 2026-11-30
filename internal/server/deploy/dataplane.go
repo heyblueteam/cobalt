@@ -292,9 +292,9 @@ func isProbableHostname(s string) bool {
 
 // CaddyDataPlaneProber adapts a ReadinessProber into the deployment-identity
 // probe the Caddy reconciler consumes (worker.DataPlaneProber). It lives here
-// because the probe mechanics (exec-through-caddy) belong to deploy; the
-// reconciler depends on it through a structural interface, so worker never
-// imports deploy.
+// because the probe mechanics (HTTP requests to Caddy's :80 and :443) belong
+// to deploy; the reconciler depends on it through a structural interface, so
+// worker never imports deploy.
 type CaddyDataPlaneProber struct {
 	Prober ReadinessProber
 }
