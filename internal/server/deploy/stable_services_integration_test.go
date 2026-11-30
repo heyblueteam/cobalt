@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -466,6 +467,15 @@ th.join();print(json.dumps(result),flush=True)
 		// Prove the real HTTP-backed injection is a parsed mismatch, not an
 		// inconclusive execution error, before spending time on fault rollouts.
 		fixture := stableHTTPDataPlane{cli: cli, probe: probe, proxy: proxy, served: fmt.Sprint(first.Number)}
+		// The data-plane probe dials Caddy from the daemon process, which here
+		// is this test. Point it at the fixture's fake Caddy for the rest of
+		// the run; the real Caddy proxy sits on the remote Swarm network.
+		fakeCaddy := httptest.NewServer(fixture)
+		t.Cleanup(fakeCaddy.Close)
+		origHTTP, origHTTPS := caddyHTTPAddress, caddyHTTPSAddress
+		caddyHTTPAddress = strings.TrimPrefix(fakeCaddy.URL, "http://")
+		caddyHTTPSAddress = closedAddress(t)
+		t.Cleanup(func() { caddyHTTPAddress, caddyHTTPSAddress = origHTTP, origHTTPS })
 		observed, err := probeDataPlane(ctx, fixture, "fixture.test")
 		if err != nil || observed.Status != http.StatusOK || observed.Served != fmt.Sprint(first.Number) {
 			t.Fatalf("data-plane fault fixture preflight: status=%d served=%q err=%v", observed.Status, observed.Served, err)
@@ -794,22 +804,36 @@ http.server.ThreadingHTTPServer(('0.0.0.0',8080),H).serve_forever()
 	return "python -u -c 'import base64;exec(base64.b64decode(\"" + base64.StdEncoding.EncodeToString([]byte(source)) + "\"))'"
 }
 
-// stableHTTPDataPlane performs a real request through Caddy, then injects only
-// the deployment-identity mismatch. Recovery still must serve real HTTP200.
+// stableHTTPDataPlane is a fake Caddy :80 listener for the data-plane probe.
+// Each probe makes a real request through the test's Caddy proxy, then answers
+// with that status and only the deployment-identity mismatch injected.
+// Recovery still must serve real HTTP200. It also serves as the orchestrator's
+// DataPlaneProber, which enables the cutover check.
 type stableHTTPDataPlane struct {
 	cli                  *docker.Client
 	probe, proxy, served string
+}
+
+func (p stableHTTPDataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	script := "import http.client; c=http.client.HTTPConnection('" + p.proxy + "',80,timeout=5); c.request('GET','/'); r=c.getresponse(); r.read(); print(r.status,end='')"
+	var out bytes.Buffer
+	err := p.cli.Exec(r.Context(), p.probe, []string{"python", "-c", script}, &out, io.Discard)
+	status, convErr := strconv.Atoi(strings.TrimSpace(out.String()))
+	if err != nil || convErr != nil {
+		// No deployment header: the probe reads this as inconclusive, so a
+		// broken fixture cannot pass for an identity mismatch.
+		http.Error(w, fmt.Sprintf("fixture request through proxy failed: %v %v", err, convErr), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set(caddy.DeploymentHeader, p.served)
+	w.WriteHeader(status)
 }
 
 func (p stableHTTPDataPlane) FindContainerByLabel(context.Context, string) (string, error) {
 	return p.probe, nil
 }
 
-func (p stableHTTPDataPlane) Exec(ctx context.Context, container string, cmd []string, out, errout io.Writer) error {
-	if len(cmd) > 1 && cmd[0] == "sh" && strings.Contains(strings.Join(cmd, " "), "GET / HTTP") {
-		script := "import http.client; c=http.client.HTTPConnection('" + p.proxy + "',80,timeout=5); c.request('GET','/'); r=c.getresponse(); r.read(); sep=chr(13)+chr(10); print('HTTP/1.1 '+str(r.status)+' OK'+sep+'X-Cobalt-Deployment: " + p.served + "'+sep+sep,end='')"
-		return p.cli.Exec(ctx, p.probe, []string{"python", "-c", script}, out, errout)
-	}
+func (p stableHTTPDataPlane) Exec(ctx context.Context, _ string, cmd []string, out, errout io.Writer) error {
 	return p.cli.Exec(ctx, p.probe, cmd, out, errout)
 }
 
