@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"log/slog"
+	"strings"
 
 	"github.com/heyblueteam/cobalt/internal/server/docker"
 	"github.com/heyblueteam/cobalt/internal/server/store"
@@ -57,6 +58,12 @@ func CleanupImages(
 
 	var removed int
 	for _, p := range allProjects {
+		// Internal image tags are cobalt/project-{project}-{image}:{n}, so the
+		// tag prefix of project "api" also matches every image of a project
+		// named "api-worker". Those images belong to the longer-named project
+		// and are judged by its own deployments, never by this one's.
+		foreign := foreignImagePrefixes(p, allProjects)
+
 		active, err := deploys.ActiveDeploymentNumbers(ctx, p.ID)
 		if err != nil {
 			log.Error("imagecleanup: list active deploys",
@@ -85,6 +92,9 @@ func CleanupImages(
 		}
 
 		for _, img := range images {
+			if belongsToAny(img.Tag, foreign) {
+				continue
+			}
 			if _, keep := activeSet[img.DeploymentNumber]; keep {
 				continue
 			}
@@ -100,4 +110,30 @@ func CleanupImages(
 	}
 	log.Info("imagecleanup: sweep complete", "removed", removed, "projects", len(allProjects))
 	return removed, nil
+}
+
+// foreignImagePrefixes returns the image tag prefixes of other projects that
+// fall inside p's own prefix, e.g. "api-worker" when p is "api".
+func foreignImagePrefixes(p store.Project, all []store.Project) []string {
+	own := docker.InternalImagePrefix(p.Name)
+	var foreign []string
+	for _, other := range all {
+		if other.ID == p.ID {
+			continue
+		}
+		if prefix := docker.InternalImagePrefix(other.Name); strings.HasPrefix(prefix, own) {
+			foreign = append(foreign, prefix)
+		}
+	}
+	return foreign
+}
+
+// belongsToAny reports whether tag starts with any of the given prefixes.
+func belongsToAny(tag string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(tag, prefix) {
+			return true
+		}
+	}
+	return false
 }
