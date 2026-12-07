@@ -45,6 +45,9 @@ type ExecGit struct{}
 // discarded; non-zero exit produces an error containing the captured
 // stderr.
 func (ExecGit) Run(ctx context.Context, dir string, args ...string) error {
+	if len(args) == 0 {
+		return errors.New("git: missing command")
+	}
 	gitArgs := args
 	if args[0] == "checkout" {
 		// Auto-maintenance started by fetch can still hold HEAD.lock.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -93,6 +94,7 @@ func TestExecGit_CheckoutWaitsForHeadLock(t *testing.T) {
 		{"config", "user.name", "Test"},
 		{"config", "user.email", "test@example.com"},
 		{"config", "commit.gpgsign", "false"},
+		{"config", "core.filesRefLockTimeout", "100"},
 		{"commit", "--allow-empty", "-m", "first"},
 		{"commit", "--allow-empty", "-m", "second"},
 	} {
@@ -114,6 +116,11 @@ func TestExecGit_CheckoutWaitsForHeadLock(t *testing.T) {
 	if err := os.WriteFile(lock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	baseline, err := exec.CommandContext(ctx, "git", "-C", dir, "checkout", "--detach", target).CombinedOutput()
+	if err == nil || !strings.Contains(string(baseline), "HEAD.lock") {
+		t.Fatalf("plain checkout should fail on HEAD.lock; got %v: %s", err, baseline)
+	}
+
 	released := make(chan error, 1)
 	time.AfterFunc(700*time.Millisecond, func() { released <- os.Remove(lock) })
 	checkoutErr := git.Run(ctx, dir, "checkout", "--detach", target)
