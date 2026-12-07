@@ -45,7 +45,13 @@ type ExecGit struct{}
 // discarded; non-zero exit produces an error containing the captured
 // stderr.
 func (ExecGit) Run(ctx context.Context, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	gitArgs := args
+	if args[0] == "checkout" {
+		// Auto-maintenance started by fetch can still hold HEAD.lock.
+		// Let Git wait briefly instead of deleting a lock it doesn't own.
+		gitArgs = append([]string{"-c", "core.filesRefLockTimeout=5000"}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "git", gitArgs...)
 	cmd.Dir = dir
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
