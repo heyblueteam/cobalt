@@ -263,3 +263,49 @@ func TestCleanupImages_ProjectListErrorBubbles(t *testing.T) {
 		t.Error("expected error when project list fails")
 	}
 }
+
+// Regression: `docker image ls --filter reference=cobalt/project-api-*` also
+// matches every image of a project named "api-worker". Sweeping "api" must
+// not judge (and delete) those images by api's deployment numbers.
+func TestCleanupImages_LeavesImagesOfLongerNamedProjects(t *testing.T) {
+	t.Parallel()
+
+	projects := &fakeProjectLister{
+		projects: []store.Project{{ID: 1, Name: "api"}, {ID: 2, Name: "api-worker"}},
+	}
+	deploys := &fakeDeployLister{
+		byProject: map[int64][]int{1: {85}, 2: {3}},
+	}
+	workerImages := []docker.ImageInfo{
+		{Tag: "cobalt/project-api-worker-backup:2", DeploymentNumber: 2},
+		{Tag: "cobalt/project-api-worker-backup:3", DeploymentNumber: 3},
+	}
+	images := &fakeImageOps{
+		byProject: map[string][]docker.ImageInfo{
+			// Docker's prefix filter for "api" returns api-worker's images too.
+			"api": append([]docker.ImageInfo{
+				{Tag: "cobalt/project-api-default:84", DeploymentNumber: 84},
+				{Tag: "cobalt/project-api-default:85", DeploymentNumber: 85},
+			}, workerImages...),
+			"api-worker": workerImages,
+		},
+	}
+
+	n, err := CleanupImages(context.Background(), quietLogger(), projects, deploys, images, 0)
+	if err != nil {
+		t.Fatalf("CleanupImages: %v", err)
+	}
+	sort.Strings(images.removed)
+	want := []string{
+		"cobalt/project-api-default:84",
+		"cobalt/project-api-worker-backup:2",
+	}
+	if n != len(want) || len(images.removed) != len(want) {
+		t.Fatalf("removed %d: %v, want %v", n, images.removed, want)
+	}
+	for i := range want {
+		if images.removed[i] != want[i] {
+			t.Errorf("removed[%d]: got %q, want %q", i, images.removed[i], want[i])
+		}
+	}
+}
