@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -80,6 +81,58 @@ func (f *fakeTokenProvider) GetInstallationToken(_ context.Context, _ store.Proj
 		return github.InstallationToken{}, f.err
 	}
 	return f.tok, nil
+}
+
+func TestExecGit_CheckoutWaitsForHeadLock(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	git := ExecGit{}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "commit.gpgsign", "false"},
+		{"config", "core.filesRefLockTimeout", "100"},
+		{"commit", "--allow-empty", "-m", "first"},
+		{"commit", "--allow-empty", "-m", "second"},
+	} {
+		if err := git.Run(ctx, dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target, err := git.Output(ctx, dir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := git.Run(ctx, dir, "checkout", "--detach", "HEAD~1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A concurrent Git process can hold this lock longer than Git's default
+	// 100 ms retry window. Only the process that owns it should remove it.
+	lock := filepath.Join(dir, ".git", "HEAD.lock")
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := exec.CommandContext(ctx, "git", "-C", dir, "checkout", "--detach", target).CombinedOutput()
+	if err == nil || !strings.Contains(string(baseline), "HEAD.lock") {
+		t.Fatalf("plain checkout should fail on HEAD.lock; got %v: %s", err, baseline)
+	}
+
+	released := make(chan error, 1)
+	time.AfterFunc(700*time.Millisecond, func() { released <- os.Remove(lock) })
+	checkoutErr := git.Run(ctx, dir, "checkout", "--detach", target)
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if checkoutErr != nil {
+		t.Fatal(checkoutErr)
+	}
+	if got, err := git.Output(ctx, dir, "rev-parse", "HEAD"); err != nil || got != target {
+		t.Fatalf("HEAD = %q, err = %v; want %q", got, err, target)
+	}
 }
 
 func TestPreparer_FreshClone(t *testing.T) {
