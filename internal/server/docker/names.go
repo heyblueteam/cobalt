@@ -62,6 +62,51 @@ func NetworkName(projectName string, deploymentNumber int) string {
 	return fmt.Sprintf("cobalt-project-%s-%d", projectName, deploymentNumber)
 }
 
+// RouterServiceName is the permanent Swarm service name and Docker DNS name
+// for a project's stable router. It is deliberately keyed only by project ID:
+// application deployments and project renames must not change this endpoint.
+//
+//	cobalt-router-{projectID}
+func RouterServiceName(projectID int64) string {
+	return fmt.Sprintf("cobalt-router-%d", projectID)
+}
+
+// RouterStateVolumeName is the persistent active-target cache volume for a
+// project's router. Keeping the cobalt-volume prefix means existing
+// project-volume inventory and deletion paths can discover it.
+func RouterStateVolumeName(projectID int64) string {
+	return VolumeName(projectID, "router-state")
+}
+
+// RouterStaticVolumeName is the persistent immutable-static-deployment volume
+// read by a project's router.
+func RouterStaticVolumeName(projectID int64) string {
+	return VolumeName(projectID, "router-static")
+}
+
+// RouterSecretKind identifies one of the router's independent credentials.
+type RouterSecretKind string
+
+const (
+	RouterControlSecret RouterSecretKind = "control"
+	RouterDataSecret    RouterSecretKind = "data"
+)
+
+// RouterSecretName returns the immutable, versioned Swarm secret name for a
+// router credential. Rotation always creates a new version instead of trying
+// to mutate a Swarm secret in place.
+func RouterSecretName(projectID int64, kind RouterSecretKind, version int64) string {
+	return fmt.Sprintf("%s-%s-v%d", RouterServiceName(projectID), kind, version)
+}
+
+func RouterControlSecretName(projectID, version int64) string {
+	return RouterSecretName(projectID, RouterControlSecret, version)
+}
+
+func RouterDataSecretName(projectID, version int64) string {
+	return RouterSecretName(projectID, RouterDataSecret, version)
+}
+
 // HookContainerName is the one-shot container name for a deploy hook.
 // hook is the cobaltfile hook key, e.g. "hook:deploy:start:before"; we
 // flatten the colons so docker is happy with it.

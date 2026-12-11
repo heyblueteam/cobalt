@@ -23,6 +23,7 @@ func newRootCmd() *cobra.Command {
 		newInitCmd(),
 		newValidateCmd(),
 		newServerCmd(),
+		newRouterCmd(),
 		newServerUpgradeHelperCmd(),
 		newServersCmd(),
 		newUseCmd(),

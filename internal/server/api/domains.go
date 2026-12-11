@@ -98,11 +98,15 @@ func (h *Handler) AddDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if err := h.reconcileCaddyForProject(r.Context(), p.ID); err != nil {
+	if err := h.reconcileDomainsForProject(r.Context(), *p, nil); err != nil {
 		// DB write succeeded; Caddy reconcile failed. The convergence
 		// loop will retry. Surface a partial-success.
 		h.Log.Warn("api: caddy reconcile after domain add failed",
 			"project_id", p.ID, "error", err)
+		if h.Routing != nil {
+			writeError(w, http.StatusInternalServerError, "domain added but routing reconciliation failed")
+			return
+		}
 	}
 	out := cobaltapi.Domain{Name: req.Name, Type: cobaltapi.DomainTypePrimary}
 	if req.RedirectTo != "" {
@@ -135,11 +139,24 @@ func (h *Handler) RemoveDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if err := h.reconcileCaddyForProjectWithDropped(r.Context(), p.ID, cascadedIDs); err != nil {
+	if err := h.reconcileDomainsForProject(r.Context(), *p, cascadedIDs); err != nil {
 		h.Log.Warn("api: caddy reconcile after domain remove failed",
 			"project_id", p.ID, "error", err)
+		if h.Routing != nil {
+			writeError(w, http.StatusInternalServerError, "domain removed but routing reconciliation failed")
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) reconcileDomainsForProject(ctx context.Context, project store.Project, droppedRedirectIDs []int64) error {
+	if h.Routing != nil {
+		if err := h.Routing.ReconcileProject(ctx, project); err != nil {
+			return err
+		}
+	}
+	return h.reconcileCaddyForProjectWithDropped(ctx, project.ID, droppedRedirectIDs)
 }
 
 // reconcileCaddyForProject pushes the project's full domain state to

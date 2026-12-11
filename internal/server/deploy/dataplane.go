@@ -6,16 +6,15 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/heyblueteam/cobalt/internal/routerproto"
 	"github.com/heyblueteam/cobalt/internal/server/caddy"
-	"github.com/heyblueteam/cobalt/internal/server/cobaltfile"
-	"github.com/heyblueteam/cobalt/internal/server/store"
+	"github.com/heyblueteam/cobalt/internal/server/routing"
 )
 
 // dataPlaneResult is what a single probe through Caddy's own listener
@@ -28,6 +27,9 @@ type dataPlaneResult struct {
 	// non-project response (e.g. Caddy's own redirect). Callers treat "" as
 	// "unknown", never as drift.
 	Served string
+	// RouteRevision is the X-Cobalt-Route-Revision stamped by the stable
+	// router. Zero means the response omitted it or carried an invalid value.
+	RouteRevision int64
 	// Status is the HTTP status code observed (0 if no HTTP response was
 	// parsed). A gateway error (502/503/504) means the router is dialing a
 	// dead upstream — itself a divergence signal.
@@ -158,8 +160,9 @@ func probeHTTPS(ctx context.Context, domain, address string) (dataPlaneResult, b
 	}
 	defer resp.Body.Close()
 	return dataPlaneResult{
-		Served: resp.Header.Get(caddy.DeploymentHeader),
-		Status: resp.StatusCode,
+		Served:        resp.Header.Get(caddy.DeploymentHeader),
+		RouteRevision: parseRouteRevision(resp.Header.Get(routerproto.RouteRevisionHeader)),
+		Status:        resp.StatusCode,
 	}, true
 }
 
@@ -181,9 +184,13 @@ func parseHTTPHead(raw string) (res dataPlaneResult, parsed bool) {
 			continue
 		}
 		if parsed {
-			if name, val, ok := splitHeader(line); ok &&
-				strings.EqualFold(name, caddy.DeploymentHeader) {
-				res.Served = val
+			if name, val, ok := splitHeader(line); ok {
+				switch {
+				case strings.EqualFold(name, caddy.DeploymentHeader):
+					res.Served = val
+				case strings.EqualFold(name, routerproto.RouteRevisionHeader):
+					res.RouteRevision = parseRouteRevision(val)
+				}
 			}
 		}
 	}
@@ -210,110 +217,15 @@ func splitHeader(line string) (name, value string, ok bool) {
 	return strings.TrimSpace(line[:i]), strings.TrimSpace(line[i+1:]), true
 }
 
+func parseRouteRevision(value string) int64 {
+	revision, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || revision < 0 {
+		return 0
+	}
+	return revision
+}
+
 func isRedirect(status int) bool { return status >= 300 && status < 400 }
-
-func isGatewayError(status int) bool {
-	return status == 502 || status == 503 || status == 504
-}
-
-// primaryDomainLister is the store subset waitDataPlaneServing needs.
-type primaryDomainLister interface {
-	ListPrimaryDomainsForProject(ctx context.Context, projectID int64) ([]string, error)
-}
-
-// Tunable so tests can shrink the wait; production leaves the defaults.
-var (
-	dataPlaneVerifyTimeout = 30 * time.Second
-	dataPlaneVerifyPoll    = 2 * time.Second
-)
-
-// waitDataPlaneServing blocks until Caddy's running router actually serves the
-// just-cut-over deployment on the data plane — confirming the cutover landed
-// in the *compiled* router, not merely the admin config tree (which can lag
-// under reload pressure; that lag, against a since-deleted upstream, is the
-// post-cutover 502 incident this guards).
-//
-// Returns nil (nothing to probe) for non-container web types, internally
-// exposed services, and projects with no primary domains.
-//
-// Timeout policy is deliberately asymmetric:
-//   - Saw the router serving a DIFFERENT deployment, or a gateway error
-//     (502/503/504 — dialing a dead upstream)? That's real divergence:
-//     return an error so the caller reverts. This is the incident signature.
-//   - Only ever got probe-infra failures (Caddy unreachable / no header)?
-//     Log loudly but return nil — a broken probe must not fail every deploy,
-//     and the convergence reconciler still catches real post-deploy drift.
-func waitDataPlaneServing(
-	ctx context.Context,
-	p ReadinessProber,
-	st primaryDomainLister,
-	project store.Project,
-	dep store.Deployment,
-	cf *cobaltfile.Cobaltfile,
-	log *slog.Logger,
-	out io.Writer,
-) error {
-	web, ok := cf.Services["web"]
-	if !ok || web.ExposedInternally || web.Type != cobaltfile.TypeContainer {
-		return nil
-	}
-	domains, err := st.ListPrimaryDomainsForProject(ctx, project.ID)
-	if err != nil {
-		log.Warn("data-plane verify: list domains failed; skipping",
-			"project_id", project.ID, "error", err)
-		return nil
-	}
-	if len(domains) == 0 {
-		return nil
-	}
-	domain := domains[0]
-	want := strconv.Itoa(dep.Number)
-
-	fmt.Fprintf(out, "🔎 confirming the live router serves deployment #%d\n", dep.Number)
-
-	deadline := time.Now().Add(dataPlaneVerifyTimeout)
-	var sawDivergence bool
-	var lastDetail string
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		res, err := probeDataPlane(ctx, p, domain)
-		switch {
-		case err != nil:
-			lastDetail = err.Error()
-		case res.Served == want:
-			fmt.Fprintf(out, "✅ live router serves deployment #%d\n", dep.Number)
-			return nil
-		case isGatewayError(res.Status):
-			sawDivergence = true
-			lastDetail = fmt.Sprintf("router returned %d (dialing a dead upstream)", res.Status)
-		case res.Served != "" && res.Served != want:
-			sawDivergence = true
-			lastDetail = fmt.Sprintf("router still serves deployment %s, want %s", res.Served, want)
-		default:
-			lastDetail = fmt.Sprintf("no deployment header yet (status %d)", res.Status)
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(dataPlaneVerifyPoll):
-		}
-	}
-
-	if sawDivergence {
-		return fmt.Errorf(
-			"live router never converged to deployment #%d within %s: %s",
-			dep.Number, dataPlaneVerifyTimeout, lastDetail)
-	}
-	log.Warn("data-plane verify: no positive confirmation, proceeding (probe inconclusive)",
-		"project_id", project.ID, "deployment", dep.Number, "detail", lastDetail)
-	fmt.Fprintf(out, "⚠️  could not confirm live router (probe inconclusive); proceeding — reconciler will self-heal if needed\n")
-	return nil
-}
 
 // isProbableHostname reports whether s is a plausible DNS hostname — letters,
 // digits, dot, hyphen only. Used to keep the probe's shell command injection-
@@ -342,6 +254,26 @@ func isProbableHostname(s string) bool {
 // imports deploy.
 type CaddyDataPlaneProber struct {
 	Prober ReadinessProber
+}
+
+// PublicDataPlaneProber adapts the shared probe mechanics to routing.Prober.
+// The manager requires both deployment identity and its durable route revision.
+type PublicDataPlaneProber struct {
+	Prober ReadinessProber
+}
+
+var _ routing.Prober = PublicDataPlaneProber{}
+
+func (p PublicDataPlaneProber) Probe(ctx context.Context, domain string) (routing.ProbeResult, error) {
+	res, err := probeDataPlane(ctx, p.Prober, domain)
+	if err != nil {
+		return routing.ProbeResult{}, err
+	}
+	return routing.ProbeResult{
+		Deployment:    res.Served,
+		RouteRevision: res.RouteRevision,
+		StatusCode:    res.Status,
+	}, nil
 }
 
 // ServedDeployment reports the deployment number the running router serves for

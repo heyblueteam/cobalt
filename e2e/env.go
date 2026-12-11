@@ -3,8 +3,12 @@ package e2e
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -20,6 +24,9 @@ type Env struct {
 	APIKey      string
 	FixtureRepo string
 	DomainBase  string
+	OriginAddr  string
+	CommitA     string
+	CommitB     string
 	Keep        bool
 	// InsecureTLS, when true, makes the e2e HTTP probe accept any
 	// server cert. Set via COBALT_E2E_INSECURE_TLS=1 to run against
@@ -41,6 +48,9 @@ const (
 	envAPIKey      = "COBALT_E2E_API_KEY"
 	envFixture     = "COBALT_E2E_FIXTURE_REPO"
 	envDomainBase  = "COBALT_E2E_DOMAIN_BASE"
+	envOriginAddr  = "COBALT_E2E_ORIGIN_ADDR"
+	envCommitA     = "COBALT_E2E_FIXTURE_COMMIT_A"
+	envCommitB     = "COBALT_E2E_FIXTURE_COMMIT_B"
 	envKeep        = "COBALT_E2E_KEEP"
 	envInsecureTLS = "COBALT_E2E_INSECURE_TLS"
 	envCACertFile  = "COBALT_E2E_CA_CERT_FILE"
@@ -68,6 +78,14 @@ func RequireEnv(t *testing.T) Env {
 	if fixture == "" {
 		fixture = defaultFixture
 	}
+	originAddr := ""
+	if raw := os.Getenv(envOriginAddr); raw != "" {
+		var err error
+		originAddr, err = normalizeOriginAddr(raw)
+		if err != nil {
+			t.Fatalf("%s=%q: %v", envOriginAddr, raw, err)
+		}
+	}
 	caPEM := ""
 	if p := os.Getenv(envCACertFile); p != "" {
 		b, err := os.ReadFile(p)
@@ -81,6 +99,9 @@ func RequireEnv(t *testing.T) Env {
 		APIKey:      key,
 		FixtureRepo: fixture,
 		DomainBase:  os.Getenv(envDomainBase),
+		OriginAddr:  originAddr,
+		CommitA:     os.Getenv(envCommitA),
+		CommitB:     os.Getenv(envCommitB),
 		Keep:        os.Getenv(envKeep) != "",
 		InsecureTLS: os.Getenv(envInsecureTLS) != "",
 		CACertPEM:   caPEM,
@@ -131,6 +152,90 @@ func (e Env) requireDomainBase(t *testing.T) string {
 		t.Skipf("set %s to run scenarios that exercise public HTTPS", envDomainBase)
 	}
 	return e.DomainBase
+}
+
+// requireStableRouter skips the installed-host scenario unless all of its
+// explicit, immutable inputs are present. Fixture commits must be full SHAs so
+// the A/B contract cannot move between runs.
+func (e Env) requireStableRouter(t *testing.T) {
+	t.Helper()
+	missing := e.missingStableRouterEnv()
+	if len(missing) > 0 {
+		t.Skipf("stable-router e2e not configured; set %s (see e2e/README.md)", strings.Join(missing, ", "))
+	}
+	if !isFullCommitSHA(e.CommitA) {
+		t.Fatalf("%s must be a full 40-character lowercase commit SHA", envCommitA)
+	}
+	if !isFullCommitSHA(e.CommitB) {
+		t.Fatalf("%s must be a full 40-character lowercase commit SHA", envCommitB)
+	}
+	if e.CommitA == e.CommitB {
+		t.Fatalf("%s and %s must identify different fixture revisions", envCommitA, envCommitB)
+	}
+}
+
+func (e Env) missingStableRouterEnv() []string {
+	missing := make([]string, 0, 4)
+	for _, item := range []struct {
+		name  string
+		value string
+	}{
+		{name: envDomainBase, value: e.DomainBase},
+		{name: envOriginAddr, value: e.OriginAddr},
+		{name: envCommitA, value: e.CommitA},
+		{name: envCommitB, value: e.CommitB},
+	} {
+		if item.value == "" {
+			missing = append(missing, item.name)
+		}
+	}
+	return missing
+}
+
+func normalizeOriginAddr(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", fmt.Errorf("address is empty")
+	}
+	if strings.Contains(value, "://") {
+		return "", fmt.Errorf("use host or host:port, not a URL")
+	}
+
+	bareIP := value
+	if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
+		bareIP = strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
+	}
+	if ip := net.ParseIP(bareIP); ip != nil {
+		return net.JoinHostPort(ip.String(), "443"), nil
+	}
+
+	host, port, err := net.SplitHostPort(value)
+	if err != nil {
+		if strings.Contains(value, ":") {
+			return "", fmt.Errorf("invalid host:port: %w", err)
+		}
+		host, port = value, "443"
+	}
+	if host == "" || strings.ContainsAny(host, "/?# \t\r\n") {
+		return "", fmt.Errorf("invalid host %q", host)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", fmt.Errorf("invalid port %q", port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(portNumber)), nil
+}
+
+func isFullCommitSHA(value string) bool {
+	if len(value) != 40 {
+		return false
+	}
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Client returns a cobalt API client wired to the e2e target.

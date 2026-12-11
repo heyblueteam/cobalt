@@ -11,6 +11,21 @@ const (
 	LabelProjectName      = "cobalt.project.name"
 	LabelServiceName      = "cobalt.service.name"
 	LabelDeploymentNumber = "cobalt.deployment.number"
+	LabelRouterResource   = "cobalt.router.resource"
+	LabelSecretVersion    = "cobalt.router.secret.version"
+)
+
+// RouterResource identifies the role of an ID-keyed permanent router
+// resource. Unlike normal deployment labels, these labels intentionally omit
+// the mutable project display name.
+type RouterResource string
+
+const (
+	RouterResourceService       RouterResource = "service"
+	RouterResourceStateVolume   RouterResource = "state-volume"
+	RouterResourceStaticVolume  RouterResource = "static-volume"
+	RouterResourceControlSecret RouterResource = "control-secret"
+	RouterResourceDataSecret    RouterResource = "data-secret"
 )
 
 // projectLabels returns the {key=value, ...} slice in the form docker
@@ -29,6 +44,35 @@ func serviceLabels(projectID int64, projectName, serviceName string, deploymentN
 		LabelServiceName+"="+serviceName,
 		LabelDeploymentNumber+"="+strconv.Itoa(deploymentNumber),
 	)
+}
+
+func routerResourceLabels(projectID int64, resource RouterResource) []string {
+	return []string{
+		LabelProjectID + "=" + strconv.FormatInt(projectID, 10),
+		LabelRouterResource + "=" + string(resource),
+	}
+}
+
+func routerSecretLabels(projectID int64, kind RouterSecretKind, version int64) []string {
+	resource := RouterResourceControlSecret
+	if kind == RouterDataSecret {
+		resource = RouterResourceDataSecret
+	}
+	return append(
+		routerResourceLabels(projectID, resource),
+		LabelSecretVersion+"="+strconv.FormatInt(version, 10),
+	)
+}
+
+func validateRouterResourceLabels(labels map[string]string, projectID int64, resource RouterResource) error {
+	wantID := strconv.FormatInt(projectID, 10)
+	if labels[LabelProjectID] != wantID {
+		return fmt.Errorf("docker: router resource ownership mismatch: project label is %q, want %q", labels[LabelProjectID], wantID)
+	}
+	if labels[LabelRouterResource] != string(resource) {
+		return fmt.Errorf("docker: router resource kind is %q, want %q", labels[LabelRouterResource], resource)
+	}
+	return nil
 }
 
 // FilterByProjectID returns the values for `--filter label=...` that select

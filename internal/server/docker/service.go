@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -56,6 +57,31 @@ type ServiceCreateOpts struct {
 	HealthInterval    time.Duration       // defaults to 3 seconds
 	Volumes           []ServiceVolume
 	ExtraParams       []string // pre-split, e.g. via SplitParams(extraSwarmParams)
+}
+
+// MountedSecret is non-sensitive service-spec metadata describing which
+// Swarm secret source is mounted at a container target filename.
+type MountedSecret struct {
+	Source string
+	Target string
+}
+
+// ServiceDetails is the stable subset of `docker service inspect` needed by
+// resource reconcilers. VirtualIPs includes CIDR suffixes exactly as Docker
+// reports them so callers can compare identity snapshots without reparsing.
+type ServiceDetails struct {
+	ID         string
+	Name       string
+	Image      string
+	Command    []string
+	Args       []string
+	User       string
+	ReadOnly   bool
+	Init       bool
+	CapDrop    []string
+	Labels     map[string]string
+	Secrets    []MountedSecret
+	VirtualIPs []string
 }
 
 // CreateService creates a swarm service with the cobalt label set, env
@@ -144,6 +170,90 @@ func (c *Client) CreateService(ctx context.Context, opts ServiceCreateOpts) erro
 	return c.run(ctx, args...)
 }
 
+// InspectService returns a Swarm service's ID, VIPs, and task configuration.
+// exists=false is returned when the service is absent.
+func (c *Client) InspectService(ctx context.Context, name string) (details ServiceDetails, exists bool, err error) {
+	out, err := c.output(ctx, "service", "inspect", "--format", "{{json .}}", name)
+	if err != nil {
+		if isNotFound(err) {
+			return ServiceDetails{}, false, nil
+		}
+		return ServiceDetails{}, false, err
+	}
+	if len(out) == 0 {
+		return ServiceDetails{}, false, nil
+	}
+	var raw struct {
+		ID   string `json:"ID"`
+		Spec struct {
+			Name         string            `json:"Name"`
+			Labels       map[string]string `json:"Labels"`
+			TaskTemplate struct {
+				ContainerSpec struct {
+					Image    string   `json:"Image"`
+					Command  []string `json:"Command"`
+					Args     []string `json:"Args"`
+					User     string   `json:"User"`
+					ReadOnly bool     `json:"ReadOnly"`
+					Init     *bool    `json:"Init"`
+					CapDrop  []string `json:"CapabilityDrop"`
+					Secrets  []struct {
+						SecretName string `json:"SecretName"`
+						File       *struct {
+							Name string `json:"Name"`
+						} `json:"File"`
+					} `json:"Secrets"`
+				} `json:"ContainerSpec"`
+			} `json:"TaskTemplate"`
+		} `json:"Spec"`
+		Endpoint struct {
+			VirtualIPs []struct {
+				Addr string `json:"Addr"`
+			} `json:"VirtualIPs"`
+		} `json:"Endpoint"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return ServiceDetails{}, false, fmt.Errorf("docker: decode service %s inspect: %w", name, err)
+	}
+	details = ServiceDetails{
+		ID:       raw.ID,
+		Name:     raw.Spec.Name,
+		Image:    raw.Spec.TaskTemplate.ContainerSpec.Image,
+		Command:  raw.Spec.TaskTemplate.ContainerSpec.Command,
+		Args:     raw.Spec.TaskTemplate.ContainerSpec.Args,
+		User:     raw.Spec.TaskTemplate.ContainerSpec.User,
+		ReadOnly: raw.Spec.TaskTemplate.ContainerSpec.ReadOnly,
+		CapDrop:  raw.Spec.TaskTemplate.ContainerSpec.CapDrop,
+		Labels:   raw.Spec.Labels,
+	}
+	if raw.Spec.TaskTemplate.ContainerSpec.Init != nil {
+		details.Init = *raw.Spec.TaskTemplate.ContainerSpec.Init
+	}
+	for _, secret := range raw.Spec.TaskTemplate.ContainerSpec.Secrets {
+		mounted := MountedSecret{Source: secret.SecretName}
+		if secret.File != nil {
+			mounted.Target = secret.File.Name
+		}
+		details.Secrets = append(details.Secrets, mounted)
+	}
+	for _, vip := range raw.Endpoint.VirtualIPs {
+		if vip.Addr != "" {
+			details.VirtualIPs = append(details.VirtualIPs, vip.Addr)
+		}
+	}
+	return details, true, nil
+}
+
+// UpdateService applies service-update flags to an existing service without
+// replacing the service object. Swarm therefore preserves the service ID,
+// stable DNS name, and VIP while rolling task containers.
+func (c *Client) UpdateService(ctx context.Context, name string, params ...string) error {
+	args := []string{"service", "update", "--detach=true"}
+	args = append(args, params...)
+	args = append(args, name)
+	return c.run(ctx, args...)
+}
+
 // RemoveService removes a swarm service by name. Returns nil if the service
 // is already gone.
 func (c *Client) RemoveService(ctx context.Context, name string) error {
@@ -217,9 +327,21 @@ func (c *Client) listServices(ctx context.Context, filters []string) ([]ServiceI
 		}
 		fields := strings.SplitN(line, "\t", 2)
 		s := ServiceInfo{Name: fields[0]}
-		if len(fields) == 2 {
+		if len(fields) >= 2 {
 			s.Replicas = parseReplicas(fields[1])
 		}
+		details, exists, err := c.InspectService(ctx, s.Name)
+		if err != nil {
+			return nil, fmt.Errorf("docker: inspect listed service %s: %w", s.Name, err)
+		}
+		if !exists {
+			// A service may disappear between list and inspect. Treat that as a
+			// concurrent successful cleanup rather than returning partial data.
+			continue
+		}
+		s.ProjectID, _ = strconv.ParseInt(details.Labels[LabelProjectID], 10, 64)
+		s.DeploymentNumber, _ = strconv.Atoi(details.Labels[LabelDeploymentNumber])
+		s.ServiceName = details.Labels[LabelServiceName]
 		services = append(services, s)
 	}
 	return services, nil

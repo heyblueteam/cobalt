@@ -54,6 +54,9 @@ func (h *Handler) ExportVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	full := docker.VolumeName(project.ID, volumeName)
+	if !h.allowUserVolume(w, r, project.ID, full) {
+		return
+	}
 
 	// Docker's `--mount type=volume,source=X` silently creates an empty
 	// volume named X when one doesn't exist, which would otherwise let
@@ -99,6 +102,9 @@ func (h *Handler) ImportVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	full := docker.VolumeName(project.ID, volumeName)
+	if !h.allowUserVolume(w, r, project.ID, full) {
+		return
+	}
 
 	// Same auto-create trap as ExportVolume — refuse to import into a
 	// volume the project doesn't already declare, since the deploy is
@@ -120,4 +126,18 @@ func (h *Handler) ImportVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) allowUserVolume(w http.ResponseWriter, r *http.Request, projectID int64, fullName string) bool {
+	internal, err := h.Docker.IsInternalRouterVolume(r.Context(), projectID, fullName)
+	if err != nil {
+		h.Log.Error("api: validate user volume", "volume", fullName, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if internal {
+		writeError(w, http.StatusNotFound, "volume not found")
+		return false
+	}
+	return true
 }

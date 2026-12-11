@@ -2,8 +2,8 @@ package api
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -158,6 +158,25 @@ func (h *Handler) RenameProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if _, err := h.DB.ActiveDeploymentForProject(r.Context(), p.ID); err == nil {
+		writeError(w, http.StatusConflict, "project cannot be renamed during an active deployment")
+		return
+	} else if !errors.Is(err, store.ErrNotFound) {
+		h.Log.Error("api: check active deployment before rename", "project_id", p.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if h.Routing != nil {
+		status, err := h.Routing.RouteStatus(r.Context(), p.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			h.writeRoutingError(w, "check route before rename", p.ID, err)
+			return
+		}
+		if err == nil && status.CandidateTarget != nil {
+			writeError(w, http.StatusConflict, "project cannot be renamed during a routing transition")
+			return
+		}
+	}
 
 	if err := h.DB.RenameProject(r.Context(), p.ID, req.Name); err != nil {
 		h.Log.Error("api: rename project", "error", err)
@@ -166,7 +185,7 @@ func (h *Handler) RenameProject(w http.ResponseWriter, r *http.Request) {
 	}
 	// Move the project's filesystem directory if it exists. Failure to
 	// move reverts the DB rename so the two stay in sync.
-	if err := renameProjectDir(p.Name, req.Name); err != nil {
+	if err := renameProjectDirs(h.DataDir, p.Name, req.Name); err != nil {
 		_ = h.DB.RenameProject(r.Context(), p.ID, p.Name)
 		h.Log.Error("api: rename project dir; reverted DB", "error", err)
 		writeError(w, http.StatusInternalServerError, "rename failed: "+err.Error())
@@ -195,19 +214,25 @@ func (h *Handler) DeleteProject(w http.ResponseWriter, r *http.Request) {
 	if h.CronManager != nil {
 		_ = h.CronManager.RemoveAllForProject(p.Name)
 	}
+	if h.Routing != nil {
+		if err := h.Routing.DeleteProjectResources(r.Context(), *p); err != nil {
+			h.Log.Error("api: delete project resources", "project_id", p.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "project resources could not be removed; project was not deleted")
+			return
+		}
+	}
+	h.cleanupProjectArtifacts(r.Context(), *p)
 	if err := h.DB.DeleteProject(r.Context(), p.ID); err != nil {
 		h.Log.Error("api: delete project", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	h.cleanupProjectArtifacts(r.Context(), *p)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // cleanupProjectArtifacts removes the on-disk paths a project owns AND
 // the per-project buildx builder, if any. Failures are logged but do not
-// fail the API call — the DB row is already gone, and stale dirs or
-// builders are recoverable by the operator.
+// fail the API call. Stale dirs or builders are recoverable by the operator.
 //
 // RemoveBuildxBuilder already absorbs the "builder doesn't exist" case
 // (the common path for solo projects), so any error here is a real
@@ -250,16 +275,39 @@ func projectToAPI(p store.Project) cobaltapi.Project {
 	return out
 }
 
-// renameProjectDir moves the project's repo + log directories from the
-// old name to the new. No-op if the old dir doesn't exist (e.g., never
-// deployed). The static-sites dir is intentionally NOT moved — old
-// deployments keep their old paths until next deploy regenerates.
-func renameProjectDir(_, _ string) error {
-	// Project root paths are under {dataDir}/projects/{name} but the
-	// API handler doesn't have DataDir today. Wired in §9b's daemon
-	// integration; for now this is a no-op so DB rename still works
-	// in tests. Real filesystem rename lands when the api Handler
-	// gains a DataDir field (next commit).
+// renameProjectDirs moves the name-keyed repo and deployment-log directories.
+// ID-keyed static and route resources intentionally remain untouched.
+func renameProjectDirs(dataDir, oldName, newName string) error {
+	if dataDir == "" {
+		return nil
+	}
+	type move struct{ oldPath, newPath string }
+	candidates := []move{
+		{filepath.Join(dataDir, "projects", oldName), filepath.Join(dataDir, "projects", newName)},
+		{filepath.Join(dataDir, "logs", "deployments", oldName), filepath.Join(dataDir, "logs", "deployments", newName)},
+	}
+	moves := make([]move, 0, len(candidates))
+	for _, candidate := range candidates {
+		if _, err := os.Lstat(candidate.oldPath); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("inspect %s: %w", candidate.oldPath, err)
+		}
+		if _, err := os.Lstat(candidate.newPath); err == nil {
+			return fmt.Errorf("destination already exists: %s", candidate.newPath)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect %s: %w", candidate.newPath, err)
+		}
+		moves = append(moves, candidate)
+	}
+	for i, candidate := range moves {
+		if err := os.Rename(candidate.oldPath, candidate.newPath); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				_ = os.Rename(moves[j].newPath, moves[j].oldPath)
+			}
+			return fmt.Errorf("move %s to %s: %w", candidate.oldPath, candidate.newPath, err)
+		}
+	}
 	return nil
 }
 
@@ -318,10 +366,3 @@ var (
 type httpErr string
 
 func (e httpErr) Error() string { return string(e) }
-
-// silence unused-import linters until renameProjectDir is wired up.
-var (
-	_ = filepath.Join
-	_ = os.Rename
-	_ = sql.NullString{}
-)

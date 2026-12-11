@@ -6,18 +6,17 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
+	"github.com/heyblueteam/cobalt/internal/routerproto"
 	"github.com/heyblueteam/cobalt/internal/server/caddy"
 	"github.com/heyblueteam/cobalt/internal/server/cobaltfile"
 	"github.com/heyblueteam/cobalt/internal/server/docker"
+	"github.com/heyblueteam/cobalt/internal/server/routing"
 	"github.com/heyblueteam/cobalt/internal/server/store"
 	"github.com/heyblueteam/cobalt/pkg/cobaltapi"
 )
@@ -39,7 +38,7 @@ func (f *orchestratorDocker) Run(ctx context.Context, args []string, stdin io.Re
 	return f.RunWithEnv(ctx, nil, args, stdin, stdout, stderr)
 }
 
-func (f *orchestratorDocker) RunWithEnv(_ context.Context, _ map[string]string, args []string, _ io.Reader, stdout, _ io.Writer) error {
+func (f *orchestratorDocker) RunWithEnv(_ context.Context, _ map[string]string, args []string, stdin io.Reader, stdout, _ io.Writer) error {
 	joined := strings.Join(args, " ")
 	f.mu.Lock()
 	f.calls = append(f.calls, joined)
@@ -56,6 +55,9 @@ func (f *orchestratorDocker) RunWithEnv(_ context.Context, _ map[string]string, 
 			break
 		}
 	}
+	if stdin != nil {
+		_, _ = io.Copy(io.Discard, stdin)
+	}
 	return nil
 }
 
@@ -70,109 +72,30 @@ func (f *orchestratorDocker) hasCall(prefix string) bool {
 	return false
 }
 
-// orchestratorCaddy is a minimal Caddy fake (separate from the routes/
-// upstream tests' fakeCaddy because we need to control swap behavior
-// per-test without per-test Caddy setup).
-type orchestratorCaddy struct {
-	*httptest.Server
+type fakeRouteManager struct {
 	mu        sync.Mutex
-	upstreams map[int64]string
-	failPatch atomic2
+	calls     []routing.CutoverRequest
+	result    routing.CutoverResult
+	err       error
+	onCutover func()
 }
 
-type atomic2 struct {
-	mu sync.Mutex
-	v  bool
+func (f *fakeRouteManager) Cutover(_ context.Context, request routing.CutoverRequest) (routing.CutoverResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, request)
+	onCutover := f.onCutover
+	result, err := f.result, f.err
+	f.mu.Unlock()
+	if onCutover != nil {
+		onCutover()
+	}
+	return result, err
 }
 
-func (a *atomic2) set(v bool) { a.mu.Lock(); a.v = v; a.mu.Unlock() }
-func (a *atomic2) get() bool  { a.mu.Lock(); defer a.mu.Unlock(); return a.v }
-
-func newOrchCaddy(t *testing.T) *orchestratorCaddy {
-	t.Helper()
-	c := &orchestratorCaddy{upstreams: map[int64]string{}}
-	c.Server = httptest.NewServer(http.HandlerFunc(c.handle))
-	t.Cleanup(c.Close)
-	return c
-}
-
-func (c *orchestratorCaddy) handle(w http.ResponseWriter, r *http.Request) {
-	if c.failPatch.get() && r.Method == http.MethodPatch {
-		http.Error(w, "patch failed", http.StatusInternalServerError)
-		return
-	}
-	// Recognize project-handler PATCHes; extract upstream dial from body.
-	if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "cobalt-project-handler-") {
-		idStr := strings.TrimPrefix(r.URL.Path, "/id/cobalt-project-handler-")
-		var id int64
-		_, _ = fmtSscan(idStr, &id)
-		body := readBody(r.Body)
-		dial := extractDial(body)
-		c.mu.Lock()
-		c.upstreams[id] = dial
-		c.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	// GET dial subpath.
-	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/upstreams/0/dial") {
-		idStr := strings.TrimPrefix(r.URL.Path, "/id/cobalt-project-handler-")
-		idStr = strings.TrimSuffix(idStr, "/upstreams/0/dial")
-		var id int64
-		_, _ = fmtSscan(idStr, &id)
-		c.mu.Lock()
-		dial := c.upstreams[id]
-		c.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`"` + stripHostFromDial(dial) + `"`))
-		return
-	}
-	// Everything else: accept.
-	w.WriteHeader(http.StatusOK)
-}
-
-// fmtSscan / extractDial / readBody / stripHostFromDial are tiny
-// inline parsers — kept here to avoid adding stdlib imports at the top.
-
-func fmtSscan(s string, n *int64) (int, error) {
-	var v int64
-	for _, ch := range s {
-		if ch < '0' || ch > '9' {
-			break
-		}
-		v = v*10 + int64(ch-'0')
-	}
-	*n = v
-	return 1, nil
-}
-
-func readBody(r io.ReadCloser) []byte {
-	defer r.Close()
-	b, _ := io.ReadAll(r)
-	return b
-}
-
-// extractDial pulls "container:port" out of a JSON PATCH body containing
-// "upstreams":[{"dial":"foo:80"}].
-func extractDial(body []byte) string {
-	const k = `"dial":"`
-	i := strings.Index(string(body), k)
-	if i < 0 {
-		return ""
-	}
-	rest := string(body[i+len(k):])
-	end := strings.IndexByte(rest, '"')
-	if end < 0 {
-		return ""
-	}
-	return rest[:end]
-}
-
-func stripHostFromDial(dial string) string {
-	if i := strings.IndexByte(dial, ':'); i >= 0 {
-		return dial[:i]
-	}
-	return dial
+func (f *fakeRouteManager) requests() []routing.CutoverRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]routing.CutoverRequest(nil), f.calls...)
 }
 
 // fakePreparer / fakeBuilder skip the git+docker work for unit tests.
@@ -205,7 +128,7 @@ func quietLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-func setupOrchestrator(t *testing.T) (*Orchestrator, *orchestratorDocker, *orchestratorCaddy, *store.DB, store.Project) {
+func setupOrchestrator(t *testing.T) (*Orchestrator, *orchestratorDocker, *fakeRouteManager, *store.DB, store.Project) {
 	t.Helper()
 	db := openTestDB(t)
 
@@ -229,25 +152,35 @@ func setupOrchestrator(t *testing.T) (*Orchestrator, *orchestratorDocker, *orche
 
 	dockerCli := docker.NewWithRunner(fdocker)
 
-	fcaddy := newOrchCaddy(t)
-	caddyCli := caddy.NewHTTPClient(fcaddy.URL, fcaddy.Client())
-	caddyCli.PatchVerifyBackoff = []time.Duration{
-		1 * time.Millisecond,
-		2 * time.Millisecond,
-		4 * time.Millisecond,
-	}
+	routes := &fakeRouteManager{result: routing.CutoverResult{CandidateDisposition: routing.Active}}
 
 	o := &Orchestrator{
-		DB:        db,
-		Docker:    dockerCli,
-		Caddy:     caddyCli,
-		Preparer:  &fakePrep{ws: defaultWorkspace()},
-		Builder:   &fakeBuild{built: defaultBuilt()},
-		DataDir:   t.TempDir(),
-		Log:       quietLog(),
-		LogWriter: io.Discard,
+		DB:          db,
+		Docker:      dockerCli,
+		Caddy:       &caddy.Client{},
+		Preparer:    &fakePrep{ws: defaultWorkspace()},
+		Builder:     &fakeBuild{built: defaultBuilt()},
+		Routing:     routes,
+		RouterImage: "cobalt:test",
+		DataDir:     t.TempDir(),
+		Log:         quietLog(),
+		LogWriter:   io.Discard,
 	}
-	return o, fdocker, fcaddy, db, *project
+	return o, fdocker, routes, db, *project
+}
+
+func enableRouterMode(t *testing.T, db *store.DB, projectID int64) {
+	t.Helper()
+	target, err := store.NewRouteTarget(routerproto.TargetV1{Kind: routerproto.TargetNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnsureProjectRoute(context.Background(), store.EnsureProjectRouteParams{
+		ProjectID: projectID, Mode: store.ProjectRouteModeRouter, ActiveTarget: target,
+		ControlToken: "control-token", DataToken: "data-token",
+	}); err != nil {
+		t.Fatalf("EnsureProjectRoute: %v", err)
+	}
 }
 
 func defaultWorkspace() *Workspace {
@@ -292,7 +225,12 @@ func enqueueAndFetch(t *testing.T, db *store.DB, projectID int64) store.Deployme
 
 func TestOrchestrator_HappyPath(t *testing.T) {
 	t.Parallel()
-	o, fdocker, fcaddy, db, project := setupOrchestrator(t)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	routes.onCutover = func() {
+		if !fdocker.hasCall("service create") || !fdocker.hasCall("service ps") || !fdocker.hasCall("exec") {
+			t.Error("routing cutover ran before candidate health and readiness completed")
+		}
+	}
 	dep := enqueueAndFetch(t, db, project.ID)
 
 	if err := o.Run(context.Background(), dep); err != nil {
@@ -304,11 +242,19 @@ func TestOrchestrator_HappyPath(t *testing.T) {
 	if !fdocker.hasCall("service ps") {
 		t.Error("expected healthcheck poll call")
 	}
-	fcaddy.mu.Lock()
-	got := fcaddy.upstreams[project.ID]
-	fcaddy.mu.Unlock()
-	if got != "api-1-web:3000" {
-		t.Errorf("Caddy upstream: got %q, want api-1-web:3000", got)
+	requests := routes.requests()
+	if len(requests) != 1 {
+		t.Fatalf("routing cutover calls = %d, want 1", len(requests))
+	}
+	request := requests[0]
+	if request.Project.ID != project.ID || request.Deployment.ID != dep.ID {
+		t.Errorf("routing identities = project %d deployment %d", request.Project.ID, request.Deployment.ID)
+	}
+	if request.Target.Kind != routerproto.TargetHTTP || request.Target.Host != "api-1-web" || request.Target.Port != 3000 {
+		t.Errorf("routing target = %+v", request.Target)
+	}
+	if len(request.Domains) != 1 || request.Domains[0] != "api.example.com" {
+		t.Errorf("routing domains = %v", request.Domains)
 	}
 }
 
@@ -326,7 +272,7 @@ func TestOrchestrator_PrepareErrorReturns(t *testing.T) {
 
 // TestOrchestrator_RejectsWebDeployWithNoDomains asserts that a web
 // project missing domains errors before the build runs (instead of
-// dying confusingly mid-Caddy-swap).
+// failing after the candidate has already started).
 func TestOrchestrator_RejectsWebDeployWithNoDomains(t *testing.T) {
 	t.Parallel()
 	o, fdocker, _, db, _ := setupOrchestrator(t)
@@ -352,25 +298,21 @@ func TestOrchestrator_RejectsWebDeployWithNoDomains(t *testing.T) {
 // a project whose `web` service is marked `exposedInternally: true` can
 // deploy end-to-end WITHOUT any domain attached. Such services are
 // deliberately internal-only — other projects reach them via the
-// cobalt-main DNS alias `{project}-{service}`, never via Caddy / a
+// cobalt-main DNS alias `{project}-{service}`, never via a
 // public domain.
 //
 // The deploy must:
 //   - pass the preflight (the orchestrator carve-out)
 //   - run service create (deploy proceeded past preflight)
-//   - SKIP the Caddy swap (the swap.go carve-out — otherwise PATCH
-//     fails with "unknown object ID cobalt-project-handler-N")
+//   - call Routing.Cutover with TargetNone so durable route state converges
 //   - finish without error
 //
 // Asserting `err == nil` is the load-bearing check: a previous version
 // of this test accepted "any deploy error is fine" which masked the
-// swap-side gap — preflight loosened, swap still tried to PATCH a route
-// that didn't exist, deploy died with a confusing post-build error.
-// Trade-clear-preflight-error-for-confusing-mid-deploy-error is the
-// exact regression we're guarding against.
+// cutover-side gap where internal-only projects skipped durable route state.
 func TestOrchestrator_ExposedInternallyWebDeploysWithoutDomain(t *testing.T) {
 	t.Parallel()
-	o, fdocker, fcaddy, db, project := setupOrchestrator(t)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
 
 	// Strip the domain seeded by setupOrchestrator so the preflight
 	// would normally fail.
@@ -396,13 +338,12 @@ func TestOrchestrator_ExposedInternallyWebDeploysWithoutDomain(t *testing.T) {
 		t.Error("expected service create call (deploy did not run past preflight)")
 	}
 
-	// Caddy must NOT have been swapped — the project has no public
-	// route, so no PATCH should have been attempted.
-	fcaddy.mu.Lock()
-	upstream := fcaddy.upstreams[project.ID]
-	fcaddy.mu.Unlock()
-	if upstream != "" {
-		t.Errorf("expected no Caddy swap for exposedInternally web; got upstream %q", upstream)
+	requests := routes.requests()
+	if len(requests) != 1 || requests[0].Target != (routerproto.TargetV1{Kind: routerproto.TargetNone}) {
+		t.Fatalf("routing requests = %+v, want one TargetNone", requests)
+	}
+	if len(requests[0].Domains) != 0 {
+		t.Errorf("routing domains = %v, want none", requests[0].Domains)
 	}
 }
 
@@ -474,7 +415,7 @@ func TestOrchestrator_BuildErrorStopsNoServices(t *testing.T) {
 
 func TestOrchestrator_HealthcheckFailureStopsServices(t *testing.T) {
 	t.Parallel()
-	o, fdocker, fcaddy, db, project := setupOrchestrator(t)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
 	// Force fail-fast: 3 shutdown states for 1 replica.
 	fdocker.stdout["service ps"] = `{"current_state":"Shutdown 1m ago","health":""}` + "\n" +
 		`{"current_state":"Failed 30s ago","health":""}` + "\n" +
@@ -490,26 +431,16 @@ func TestOrchestrator_HealthcheckFailureStopsServices(t *testing.T) {
 	if !fdocker.hasCall("service rm") {
 		t.Error("expected services to be cleaned up")
 	}
-	// Caddy must NOT have been touched.
-	fcaddy.mu.Lock()
-	defer fcaddy.mu.Unlock()
-	if len(fcaddy.upstreams) != 0 {
-		t.Errorf("Caddy was touched: %v", fcaddy.upstreams)
+	if len(routes.requests()) != 0 {
+		t.Error("routing cutover ran before candidate health succeeded")
 	}
 }
 
-func TestOrchestrator_CaddyVerifyFailureRevertsAndCleansUp(t *testing.T) {
+func TestOrchestrator_SafeToRemoveCutoverFailureStopsCandidate(t *testing.T) {
 	t.Parallel()
-	o, fdocker, fcaddy, db, project := setupOrchestrator(t)
-
-	// First seed a "previous successful deployment" so revert has a target.
-	prevID, _ := db.CreateDeployment(context.Background(), store.Deployment{
-		ProjectID: project.ID, Number: 1, Status: cobaltapi.StateQueued,
-	})
-	_ = db.SetDeploymentStatus(context.Background(), prevID, cobaltapi.StateSuccess)
-
-	// Force Caddy to reject all PATCHes.
-	fcaddy.failPatch.set(true)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	routes.result = routing.CutoverResult{Revision: 4, CandidateDisposition: routing.SafeToRemove}
+	routes.err = errors.New("candidate never became ready")
 
 	dep := enqueueAndFetch(t, db, project.ID)
 	err := o.Run(context.Background(), dep)
@@ -517,27 +448,70 @@ func TestOrchestrator_CaddyVerifyFailureRevertsAndCleansUp(t *testing.T) {
 		t.Error("expected error")
 	}
 	if !fdocker.hasCall("service rm") {
-		t.Error("expected services to be cleaned up after Caddy failure")
+		t.Error("safe candidate was not stopped after routing failure")
+	}
+	if len(routes.requests()) != 1 {
+		t.Errorf("routing cutover calls = %d, want 1", len(routes.requests()))
 	}
 }
 
-func TestOrchestrator_FirstDeployNoPriorSuccessForRevert(t *testing.T) {
+func TestOrchestrator_MustRetainCutoverFailureLeavesCandidate(t *testing.T) {
 	t.Parallel()
-	o, _, fcaddy, db, project := setupOrchestrator(t)
-	// No prior successful deployment. Force Caddy to fail so revert path
-	// runs. Revert should be a no-op (logged "no prior success") and the
-	// orchestrator should still return the original error.
-	fcaddy.failPatch.set(true)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	routes.result = routing.CutoverResult{Revision: 5, CandidateDisposition: routing.MustRetain}
+	routes.err = errors.New("compensation observation timed out")
+	var output bytes.Buffer
+	var logs bytes.Buffer
+	o.LogWriter = &output
+	o.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	ws := o.Preparer.(*fakePrep).ws
+	ws.Cobaltfile.Services[cobaltfile.HookDeployStartAfter] = cobaltfile.Service{
+		Type: cobaltfile.TypeCommand, Image: "default", Command: "echo after",
+	}
 
 	dep := enqueueAndFetch(t, db, project.ID)
 	if err := o.Run(context.Background(), dep); err == nil {
 		t.Error("expected error")
 	}
+	if fdocker.hasCall("service rm") {
+		t.Error("must-retain candidate was stopped")
+	}
+	if fdocker.hasCall("network rm") {
+		t.Error("must-retain candidate network was removed")
+	}
+	if fdocker.hasCall("run --rm --name api-hook-deploy-start-after.1") {
+		t.Error("after-hook ran without an active routing result")
+	}
+	if !strings.Contains(output.String(), "retaining deployment #1") {
+		t.Errorf("deploy output did not explain retained candidate: %q", output.String())
+	}
+	if !strings.Contains(logs.String(), "retaining candidate service and network") {
+		t.Errorf("structured log did not record retained candidate: %q", logs.String())
+	}
+}
+
+func TestOrchestrator_ActiveDispositionContinues(t *testing.T) {
+	t.Parallel()
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	routes.result = routing.CutoverResult{Revision: 6, CandidateDisposition: routing.Active}
+	routes.err = errors.New("late response error after activation")
+	ws := o.Preparer.(*fakePrep).ws
+	ws.Cobaltfile.Services[cobaltfile.HookDeployStartAfter] = cobaltfile.Service{
+		Type: cobaltfile.TypeCommand, Image: "default", Command: "echo after",
+	}
+
+	dep := enqueueAndFetch(t, db, project.ID)
+	if err := o.Run(context.Background(), dep); err != nil {
+		t.Fatalf("active candidate should continue: %v", err)
+	}
+	if !fdocker.hasCall("run --rm --name api-hook-deploy-start-after.1") {
+		t.Error("after-hook did not run for active candidate")
+	}
 }
 
 func TestOrchestrator_AfterHookFailureDoesNotRollBack(t *testing.T) {
 	t.Parallel()
-	o, fdocker, fcaddy, db, project := setupOrchestrator(t)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
 
 	// Add an after-hook that's wired to fail.
 	ws := o.Preparer.(*fakePrep).ws
@@ -555,21 +529,24 @@ func TestOrchestrator_AfterHookFailureDoesNotRollBack(t *testing.T) {
 	if err := o.Run(context.Background(), dep); err != nil {
 		t.Errorf("after-hook failure should NOT fail deploy, got: %v", err)
 	}
-	// Caddy upstream should still have been swapped — the deploy is live.
-	fcaddy.mu.Lock()
-	defer fcaddy.mu.Unlock()
-	if got := fcaddy.upstreams[project.ID]; got != "api-1-web:3000" {
-		t.Errorf("upstream: got %q, want api-1-web:3000", got)
+	if len(routes.requests()) != 1 {
+		t.Errorf("routing cutover calls = %d, want 1", len(routes.requests()))
 	}
 }
 
 // TestOrchestrator_HooksHappyPath asserts both before- and after-hooks are
 // actually invoked through the deploy flow, in the right order relative to
-// service create / Caddy swap, with extraRunParams threaded into argv.
+// service create / routing activation, with extraRunParams threaded into argv.
 // The negative path is covered by TestOrchestrator_AfterHookFailureDoesNotRollBack.
 func TestOrchestrator_HooksHappyPath(t *testing.T) {
 	t.Parallel()
-	o, fdocker, _, db, project := setupOrchestrator(t)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	cutoverAfterDockerCalls := -1
+	routes.onCutover = func() {
+		fdocker.mu.Lock()
+		cutoverAfterDockerCalls = len(fdocker.calls)
+		fdocker.mu.Unlock()
+	}
 
 	ws := o.Preparer.(*fakePrep).ws
 	ws.Cobaltfile.Services[cobaltfile.HookDeployStartBefore] = cobaltfile.Service{
@@ -612,6 +589,9 @@ func TestOrchestrator_HooksHappyPath(t *testing.T) {
 	if idxAfter <= idxCreate {
 		t.Errorf("after-hook should run after service create (after=%d, create=%d)", idxAfter, idxCreate)
 	}
+	if cutoverAfterDockerCalls < 0 || idxAfter < cutoverAfterDockerCalls {
+		t.Errorf("after-hook should run only after routing activation (after=%d, cutover after call=%d)", idxAfter, cutoverAfterDockerCalls)
+	}
 
 	// extraRunParams from the cobaltfile must reach the actual docker argv
 	// for the before-hook. The after-hook didn't set them, so don't check.
@@ -632,9 +612,9 @@ func firstCallIndex(calls []string, prefix string) int {
 	return -1
 }
 
-func TestOrchestrator_NoWebServiceSkipsCaddy(t *testing.T) {
+func TestOrchestrator_NoWebServiceStillCallsRoutingManager(t *testing.T) {
 	t.Parallel()
-	o, _, fcaddy, db, project := setupOrchestrator(t)
+	o, _, routes, db, project := setupOrchestrator(t)
 	// Replace web with a cron-only project.
 	ws := o.Preparer.(*fakePrep).ws
 	ws.Cobaltfile.Services = map[string]cobaltfile.Service{
@@ -651,16 +631,15 @@ func TestOrchestrator_NoWebServiceSkipsCaddy(t *testing.T) {
 	if err := o.Run(context.Background(), dep); err != nil {
 		t.Errorf("no-web deploy: %v", err)
 	}
-	fcaddy.mu.Lock()
-	defer fcaddy.mu.Unlock()
-	if len(fcaddy.upstreams) != 0 {
-		t.Errorf("Caddy should not have been touched: %v", fcaddy.upstreams)
+	requests := routes.requests()
+	if len(requests) != 1 || requests[0].Target.Kind != routerproto.TargetNone {
+		t.Fatalf("routing requests = %+v, want one TargetNone", requests)
 	}
 }
 
 func TestOrchestrator_GeneratorSwapsToStaticSite(t *testing.T) {
 	t.Parallel()
-	o, _, _, db, project := setupOrchestrator(t)
+	o, _, routes, db, project := setupOrchestrator(t)
 	// Override the static-sites root so the generator's mkdir lands in a
 	// writable temp dir.
 	o.Caddy.StaticSitesDir = t.TempDir()
@@ -684,6 +663,171 @@ func TestOrchestrator_GeneratorSwapsToStaticSite(t *testing.T) {
 	if _, err := os.Stat(wantDir); err != nil {
 		t.Errorf("static dir not created: %v", err)
 	}
+	requests := routes.requests()
+	if len(requests) != 1 || requests[0].Target.Kind != routerproto.TargetStatic ||
+		requests[0].Target.StaticKey != routerproto.CanonicalStaticKey(project.ID, dep.ID) {
+		t.Fatalf("routing requests = %+v, want canonical static target", requests)
+	}
+}
+
+func TestOrchestrator_DirectStaticDoesNotRequireRouterVolume(t *testing.T) {
+	t.Parallel()
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	web := cobaltfile.Service{Type: cobaltfile.TypeStatic, PublicPath: "dist", Port: 8000}
+	o.Preparer = &fakePrep{ws: &Workspace{
+		Path: "/workspace-is-not-needed-by-direct-mode", Commit: "abc",
+		Cobaltfile: &cobaltfile.Cobaltfile{Version: "1.0", Services: map[string]cobaltfile.Service{"web": web}},
+	}}
+	o.Builder = &fakeBuild{built: []BuiltService{{Name: "web", Service: web}}}
+	o.RouterImage = ""
+
+	dep := enqueueAndFetch(t, db, project.ID)
+	if err := o.Run(context.Background(), dep); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if fdocker.hasCall("volume inspect") || fdocker.hasCall("volume create") {
+		t.Fatalf("direct static deploy touched router volumes: %v", fdocker.calls)
+	}
+	requests := routes.requests()
+	if len(requests) != 1 || requests[0].Target.Kind != routerproto.TargetStatic {
+		t.Fatalf("routing requests = %+v", requests)
+	}
+}
+
+func TestOrchestrator_RouterStaticStagesArchiveBeforeCandidate(t *testing.T) {
+	t.Parallel()
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	enableRouterMode(t, db, project.ID)
+
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "dist", "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "dist", "index.html"), []byte("ready"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	web := cobaltfile.Service{Type: cobaltfile.TypeStatic, PublicPath: "dist", Port: 8000}
+	o.Preparer = &fakePrep{ws: &Workspace{
+		Path: workspace, Commit: "abc",
+		Cobaltfile: &cobaltfile.Cobaltfile{Version: "1.0", Services: map[string]cobaltfile.Service{"web": web}},
+	}}
+	o.Builder = &fakeBuild{built: []BuiltService{{Name: "web", Service: web}}}
+	routes.onCutover = func() {
+		fdocker.mu.Lock()
+		defer fdocker.mu.Unlock()
+		stage := firstCallIndex(fdocker.calls, "run --rm -i --user 0:0 --entrypoint /bin/sh")
+		if stage < 0 || !strings.Contains(fdocker.calls[stage], "projects/1/deployments/") {
+			t.Errorf("candidate selected before canonical static archive staging: %v", fdocker.calls)
+		}
+	}
+
+	dep := enqueueAndFetch(t, db, project.ID)
+	if err := o.Run(context.Background(), dep); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	requests := routes.requests()
+	if len(requests) != 1 || requests[0].Target.Kind != routerproto.TargetStatic ||
+		requests[0].Target.StaticKey != routerproto.CanonicalStaticKey(project.ID, dep.ID) {
+		t.Fatalf("routing requests = %+v", requests)
+	}
+}
+
+func TestOrchestrator_RouterStaticStageFailureNeverSelectsCandidate(t *testing.T) {
+	t.Parallel()
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	enableRouterMode(t, db, project.ID)
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "dist"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	web := cobaltfile.Service{Type: cobaltfile.TypeStatic, PublicPath: "dist", Port: 8000}
+	o.Preparer = &fakePrep{ws: &Workspace{
+		Path: workspace, Commit: "abc",
+		Cobaltfile: &cobaltfile.Cobaltfile{Version: "1.0", Services: map[string]cobaltfile.Service{"web": web}},
+	}}
+	o.Builder = &fakeBuild{built: []BuiltService{{Name: "web", Service: web}}}
+	fdocker.errs["run --rm -i --user 0:0 --entrypoint /bin/sh"] = errors.New("tar extraction failed")
+
+	dep := enqueueAndFetch(t, db, project.ID)
+	err := o.Run(context.Background(), dep)
+	if err == nil || !strings.Contains(err.Error(), "static staging") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(routes.requests()) != 0 {
+		t.Fatalf("routing selected an unstaged candidate: %+v", routes.requests())
+	}
+}
+
+func TestOrchestrator_RouterGeneratorPublishesBeforeCandidate(t *testing.T) {
+	t.Parallel()
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	enableRouterMode(t, db, project.ID)
+	web := cobaltfile.Service{Type: cobaltfile.TypeGenerator, Image: "default", Command: "build-site", Port: 8000}
+	o.Preparer = &fakePrep{ws: &Workspace{
+		Path: t.TempDir(), Commit: "abc",
+		Cobaltfile: &cobaltfile.Cobaltfile{Version: "1.0", Services: map[string]cobaltfile.Service{"web": web}},
+	}}
+	o.Builder = &fakeBuild{built: []BuiltService{{Name: "web", Service: web, ImageTag: "generator:v1"}}}
+	routes.onCutover = func() {
+		fdocker.mu.Lock()
+		defer fdocker.mu.Unlock()
+		generator := firstCallIndex(fdocker.calls, "run --rm --name api-1-web-gen")
+		publish := -1
+		for i, call := range fdocker.calls {
+			if strings.Contains(call, `mv "$staging" "$key"`) {
+				publish = i
+			}
+		}
+		if generator < 0 || publish <= generator {
+			t.Errorf("candidate selected before generator publish: %v", fdocker.calls)
+		}
+		if !strings.Contains(fdocker.calls[generator], "volume-subpath=projects/1/deployments/") ||
+			!strings.Contains(fdocker.calls[generator], "--workdir /output") {
+			t.Errorf("generator target = %q", fdocker.calls[generator])
+		}
+	}
+
+	dep := enqueueAndFetch(t, db, project.ID)
+	if err := o.Run(context.Background(), dep); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	requests := routes.requests()
+	if len(requests) != 1 || requests[0].Target.StaticKey != routerproto.CanonicalStaticKey(project.ID, dep.ID) {
+		t.Fatalf("routing requests = %+v", requests)
+	}
+}
+
+func TestOrchestrator_RouterGeneratorFailureCleansStagingBeforeCandidate(t *testing.T) {
+	t.Parallel()
+	o, fdocker, routes, db, project := setupOrchestrator(t)
+	enableRouterMode(t, db, project.ID)
+	web := cobaltfile.Service{Type: cobaltfile.TypeGenerator, Image: "default", Command: "build-site", Port: 8000}
+	o.Preparer = &fakePrep{ws: &Workspace{
+		Path: t.TempDir(), Commit: "abc",
+		Cobaltfile: &cobaltfile.Cobaltfile{Version: "1.0", Services: map[string]cobaltfile.Service{"web": web}},
+	}}
+	o.Builder = &fakeBuild{built: []BuiltService{{Name: "web", Service: web, ImageTag: "generator:v1"}}}
+	fdocker.errs["run --rm --name api-1-web-gen"] = errors.New("generator failed")
+	fdocker.stdout["volume inspect"] = `{"Name":"cobalt-volume-1-router-static","Labels":{"cobalt.project.id":"1","cobalt.router.resource":"static-volume"}}`
+
+	dep := enqueueAndFetch(t, db, project.ID)
+	if err := o.Run(context.Background(), dep); err == nil {
+		t.Fatal("expected generator failure")
+	}
+	if len(routes.requests()) != 0 {
+		t.Fatalf("routing selected a failed generator candidate: %+v", routes.requests())
+	}
+	fdocker.mu.Lock()
+	defer fdocker.mu.Unlock()
+	cleaned := false
+	for _, call := range fdocker.calls {
+		if strings.Contains(call, `rm -rf "${key}.staging"`) {
+			cleaned = true
+		}
+	}
+	if !cleaned {
+		t.Fatalf("failed generator staging was not cleaned: %v", fdocker.calls)
+	}
 }
 
 // Mid-flight context cancellation is exercised indirectly via the
@@ -691,79 +835,3 @@ func TestOrchestrator_GeneratorSwapsToStaticSite(t *testing.T) {
 // path is identical. Deterministically interrupting between specific
 // orchestrator steps requires goroutine choreography that's flaky as a
 // unit test — covered by the §12 cutover dogfood instead.
-
-// TestOrchestrator_CaddyFailsAfterServicesRunning_VerifiesServiceRmCall
-// uses the real ExecRunner (docker CLI) instead of a fake to validate that
-// the correct `docker service rm` arguments are emitted when Caddy fails
-// mid-cutover. Without a Swarm in the test environment the call will fail
-// at the transport layer, but the arguments are verified before error
-// propagation, so we catch argv-shape bugs.
-func TestOrchestrator_CaddyFailsAfterServicesRunning_VerifiesServiceRmCall(t *testing.T) {
-	t.Parallel()
-	if testing.Short() {
-		t.Skip("requires real ExecRunner")
-	}
-
-	db := openTestDB(t)
-
-	pid, err := db.CreateProject(context.Background(), store.Project{
-		Name: "api", GithubRepo: "h/api", Branch: "main",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.AddDomain(context.Background(), pid, "api.example.com"); err != nil {
-		t.Fatal(err)
-	}
-	project, _ := db.GetProjectByName(context.Background(), "api")
-
-	fdocker := newOrchDocker()
-	fdocker.stdout["service ps"] = `{"current_state":"Running","health":""}` + "\n"
-	fdocker.stdout["service ls"] = ""
-	fdocker.stdout["network ls"] = ""
-	dockerCli := docker.NewWithRunner(fdocker)
-
-	fcaddy := newOrchCaddy(t)
-	fcaddy.failPatch.set(true)
-	caddyCli := caddy.NewHTTPClient(fcaddy.URL, fcaddy.Client())
-	caddyCli.PatchVerifyBackoff = []time.Duration{1 * time.Millisecond, 2 * time.Millisecond}
-
-	prevID, _ := db.CreateDeployment(context.Background(), store.Deployment{
-		ProjectID: project.ID, Number: 1, Status: cobaltapi.StateQueued,
-	})
-	_ = db.SetDeploymentStatus(context.Background(), prevID, cobaltapi.StateSuccess)
-
-	o := &Orchestrator{
-		DB:        db,
-		Docker:    dockerCli,
-		Caddy:     caddyCli,
-		Preparer:  &fakePrep{ws: defaultWorkspace()},
-		Builder:   &fakeBuild{built: defaultBuilt()},
-		DataDir:   t.TempDir(),
-		Log:       quietLog(),
-		LogWriter: io.Discard,
-	}
-
-	q := NewQueue(db)
-	id, _, err := q.Enqueue(context.Background(), EnqueueRequest{ProjectID: project.ID})
-	if err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	_ = db.SetDeploymentStatus(context.Background(), id, cobaltapi.StateFetching)
-	dep, err := db.GetDeployment(context.Background(), id)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	err = o.Run(context.Background(), *dep)
-	if err == nil {
-		t.Error("expected error from Caddy failure")
-	}
-
-	if !fdocker.hasCall("service create") {
-		t.Error("expected service create call")
-	}
-	if !fdocker.hasCall("service rm") {
-		t.Error("expected service rm call (cleanup after Caddy failure)")
-	}
-}

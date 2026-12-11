@@ -24,9 +24,23 @@ func (p *Project) Deploy(t *testing.T) *cobaltapi.Deployment {
 // DeployWithTimeout is Deploy with an explicit overall timeout.
 func (p *Project) DeployWithTimeout(t *testing.T, timeout time.Duration) *cobaltapi.Deployment {
 	t.Helper()
-	final := p.deployRaw(t, timeout)
+	final := p.deployRaw(t, timeout, cobaltapi.DeploymentCreateRequest{})
 	if final.Status != cobaltapi.StateSuccess {
 		t.Fatalf("deploy %d ended in %s (expected success)", final.ID, final.Status)
+	}
+	return final
+}
+
+// DeployAtCommit deploys one immutable fixture revision and verifies that the
+// terminal deployment still identifies the exact requested commit.
+func (p *Project) DeployAtCommit(t *testing.T, commit string) *cobaltapi.Deployment {
+	t.Helper()
+	final := p.deployRaw(t, 10*time.Minute, cobaltapi.DeploymentCreateRequest{Commit: commit})
+	if final.Status != cobaltapi.StateSuccess {
+		t.Fatalf("deploy %d at commit %s ended in %s (expected success)", final.ID, commit, final.Status)
+	}
+	if final.CommitSHA != commit {
+		t.Fatalf("deploy %d commit = %q, want exact fixture commit %q", final.ID, final.CommitSHA, commit)
 	}
 	return final
 }
@@ -38,18 +52,18 @@ func (p *Project) DeployWithTimeout(t *testing.T, timeout time.Duration) *cobalt
 // container.
 func (p *Project) DeployExpectingFailure(t *testing.T, timeout time.Duration) *cobaltapi.Deployment {
 	t.Helper()
-	final := p.deployRaw(t, timeout)
+	final := p.deployRaw(t, timeout, cobaltapi.DeploymentCreateRequest{})
 	if final.Status == cobaltapi.StateSuccess {
 		t.Fatalf("deploy %d succeeded; expected failure", final.ID)
 	}
 	return final
 }
 
-func (p *Project) deployRaw(t *testing.T, timeout time.Duration) *cobaltapi.Deployment {
+func (p *Project) deployRaw(t *testing.T, timeout time.Duration, req cobaltapi.DeploymentCreateRequest) *cobaltapi.Deployment {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	d, err := p.client.CreateDeployment(ctx, p.Name, cobaltapi.DeploymentCreateRequest{})
+	d, err := p.client.CreateDeployment(ctx, p.Name, req)
 	if err != nil {
 		t.Fatalf("create deployment: %v", err)
 	}

@@ -47,17 +47,28 @@ const (
 // it acts only after `threshold` consecutive failures and never more often
 // than `cooldown`.
 type CaddyWatchdog struct {
-	ping        CaddyPinger
-	docker      CaddyServiceRestarter
-	serviceName string
-	log         *slog.Logger
-	threshold   int
-	cooldown    time.Duration
-	now         func() time.Time
+	ping         CaddyPinger
+	docker       CaddyServiceRestarter
+	serviceName  string
+	log          *slog.Logger
+	threshold    int
+	cooldown     time.Duration
+	now          func() time.Time
+	afterRestart func(context.Context) error
 
 	mu          sync.Mutex
 	fails       int
 	lastRestart time.Time
+}
+
+// SetAfterRestart installs the immediate route-restoration callback. Caddy is
+// intentionally configured without autosave because route configs contain
+// private router credentials, so a restarted task must be repopulated before
+// waiting for the next periodic reconciliation tick.
+func (w *CaddyWatchdog) SetAfterRestart(callback func(context.Context) error) {
+	w.mu.Lock()
+	w.afterRestart = callback
+	w.mu.Unlock()
 }
 
 // NewCaddyWatchdog builds a watchdog with production defaults. An empty
@@ -120,6 +131,11 @@ func (w *CaddyWatchdog) Tick(ctx context.Context) {
 		w.log.Error("caddy watchdog: service restart failed",
 			"service", w.serviceName, "error", err)
 		return
+	}
+	if w.afterRestart != nil {
+		if err := w.afterRestart(ctx); err != nil {
+			w.log.Error("caddy watchdog: immediate route restoration incomplete", "error", err)
+		}
 	}
 	w.lastRestart = w.now()
 	w.fails = 0

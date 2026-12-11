@@ -24,6 +24,23 @@ type fakeReconcileStore struct {
 	domainsErr error
 }
 
+type routeAwareReconcileStore struct {
+	*fakeReconcileStore
+	routes   map[int64]*store.ProjectRoute
+	routeErr error
+}
+
+func (f *routeAwareReconcileStore) GetProjectRoute(_ context.Context, projectID int64) (*store.ProjectRoute, error) {
+	if f.routeErr != nil {
+		return nil, f.routeErr
+	}
+	route := f.routes[projectID]
+	if route == nil {
+		return nil, store.ErrNotFound
+	}
+	return route, nil
+}
+
 func (f *fakeReconcileStore) ListProjects(_ context.Context) ([]store.Project, error) {
 	return f.projects, f.listErr
 }
@@ -226,6 +243,67 @@ func TestReconcile_PatchesUpstreamOnDrift(t *testing.T) {
 	}
 	if cy.serveCalls[0].Port != 3000 {
 		t.Errorf("ServeService port: got %d, want 3000", cy.serveCalls[0].Port)
+	}
+}
+
+func TestReconcile_RespectsDurableRoutingMode(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		mode          store.ProjectRouteMode
+		hasRoute      bool
+		wantCorrected int
+		wantPatches   int
+	}{
+		{name: "router mode is owned by routing manager", mode: store.ProjectRouteModeRouter, hasRoute: true},
+		{name: "direct mode retains generation reconcile", mode: store.ProjectRouteModeDirect, hasRoute: true, wantCorrected: 1, wantPatches: 1},
+		{name: "no route retains legacy generation reconcile", wantCorrected: 1, wantPatches: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cf := mustCobaltfileJSON(t, &cobaltfile.Cobaltfile{
+				Version: "1.0",
+				Services: map[string]cobaltfile.Service{
+					"web": {Type: cobaltfile.TypeContainer, Image: "default", Port: 3000},
+				},
+				Images: map[string]cobaltfile.Image{"default": {Dockerfile: "Dockerfile", Context: "."}},
+			})
+			base := &fakeReconcileStore{
+				projects: []store.Project{{ID: 1, Name: "api"}},
+				lastByID: map[int64]*store.Deployment{
+					1: {
+						ID: 10, ProjectID: 1, Number: 7, Status: cobaltapi.StateSuccess,
+						ResolvedCobaltfile: nullStr(cf),
+					},
+				},
+				domains: map[int64][]string{1: {"api.example.com"}},
+			}
+			routes := make(map[int64]*store.ProjectRoute)
+			if tc.hasRoute {
+				routes[1] = &store.ProjectRoute{ProjectID: 1, Mode: tc.mode}
+			}
+			st := &routeAwareReconcileStore{
+				fakeReconcileStore: base,
+				routes:             routes,
+			}
+			cy := newFakeReconcileCaddy()
+			cy.routeExists[1] = true
+			// A legacy pass sees this stable-router upstream as drift and would
+			// replace it with api-7-web. Router mode must never do that.
+			cy.upstream[1] = "cobalt-router-1"
+
+			corrected, err := ReconcileCaddyState(context.Background(), quietLogger(), st, cy, nil, nil)
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if corrected != tc.wantCorrected {
+				t.Errorf("corrected: got %d, want %d", corrected, tc.wantCorrected)
+			}
+			if len(cy.serveCalls) != tc.wantPatches {
+				t.Errorf("ServeService calls: got %d, want %d", len(cy.serveCalls), tc.wantPatches)
+			}
+		})
 	}
 }
 

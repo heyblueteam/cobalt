@@ -14,6 +14,11 @@ func TestNames(t *testing.T) {
 		{InternalImageName("api", "default", 7), "cobalt/project-api-default:7"},
 		{InternalImagePrefix("api"), "cobalt/project-api-"},
 		{VolumeName(5, "data"), "cobalt-volume-5-data"},
+		{RouterServiceName(5), "cobalt-router-5"},
+		{RouterStateVolumeName(5), "cobalt-volume-5-router-state"},
+		{RouterStaticVolumeName(5), "cobalt-volume-5-router-static"},
+		{RouterControlSecretName(5, 3), "cobalt-router-5-control-v3"},
+		{RouterDataSecretName(5, 4), "cobalt-router-5-data-v4"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {
@@ -175,6 +180,23 @@ func TestLabels(t *testing.T) {
 	for i := range got {
 		if got[i] != want[i] {
 			t.Errorf("[%d]: got %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestRouterResourceLabelsUseStableProjectIDOnly(t *testing.T) {
+	t.Parallel()
+	got := routerResourceLabels(7, RouterResourceService)
+	want := []string{
+		"cobalt.project.id=7",
+		"cobalt.router.resource=service",
+	}
+	if !equalStrings(got, want) {
+		t.Fatalf("routerResourceLabels: got %v, want %v", got, want)
+	}
+	for _, label := range got {
+		if label == "cobalt.project.name=api" {
+			t.Fatalf("permanent router labels must not include mutable project name: %v", got)
 		}
 	}
 }

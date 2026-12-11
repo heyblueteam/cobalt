@@ -3,6 +3,7 @@ package cobaltfile
 import (
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -80,6 +81,9 @@ func validateService(name string, s Service) error {
 	if s.MinReplicas > 0 && s.Type != TypeContainer {
 		return fmt.Errorf("cobaltfile: service %q minReplicas only valid for type=container (got %q)", name, s.Type)
 	}
+	if err := validatePublicPath(s.PublicPath); err != nil {
+		return fmt.Errorf("cobaltfile: service %q publicPath: %w", name, err)
+	}
 	if s.StopFirst {
 		if s.Type != TypeContainer {
 			return fmt.Errorf("cobaltfile: service %q stopFirst only valid for type=container (got %q)", name, s.Type)
@@ -134,6 +138,51 @@ func validateService(name string, s Service) error {
 	}
 	if s.Health != nil && strings.TrimSpace(s.Health.Command) == "" {
 		return fmt.Errorf("cobaltfile: service %q health.command is required when health is set", name)
+	}
+	if err := validateExtraSwarmParams(s.ExtraSwarmParams); err != nil {
+		return fmt.Errorf("cobaltfile: service %q extraSwarmParams: %w", name, err)
+	}
+	return nil
+}
+
+func validateExtraSwarmParams(value string) error {
+	// These flags escape Cobalt's project ownership boundary. In particular,
+	// allowing --secret lets a project mount another project's predictable
+	// router credentials, while labels can make resources evade cleanup.
+	for _, token := range strings.Fields(value) {
+		flag, _, _ := strings.Cut(token, "=")
+		switch flag {
+		case "--secret", "--config", "--mount", "--network", "--label", "-l", "--container-label", "--name":
+			return fmt.Errorf("flag %q is managed by Cobalt and is not allowed", flag)
+		}
+	}
+	return nil
+}
+
+func validatePublicPath(value string) error {
+	if value == "" || strings.TrimSpace(value) == "" {
+		return errors.New("must not be empty")
+	}
+	if strings.Contains(value, `\`) {
+		return errors.New("must use forward slashes")
+	}
+	isDrivePath := len(value) >= 2 && value[1] == ':' &&
+		((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z'))
+	if strings.HasPrefix(value, "/") || isDrivePath {
+		return errors.New("must be relative")
+	}
+	if strings.ContainsRune(value, '\x00') {
+		return errors.New("must not contain NUL")
+	}
+	clean := path.Clean(value)
+	if clean == "." {
+		return errors.New("must identify a directory below the project root")
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return errors.New("must not traverse outside the project root")
+	}
+	if clean != value {
+		return fmt.Errorf("must be a clean slash path (want %q)", clean)
 	}
 	return nil
 }

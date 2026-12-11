@@ -2,11 +2,14 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 
+	"github.com/heyblueteam/cobalt/internal/routerproto"
 	"github.com/heyblueteam/cobalt/internal/server/docker"
 	"github.com/heyblueteam/cobalt/internal/server/store"
 )
@@ -17,16 +20,15 @@ type CleanupDocker interface {
 	RemoveService(ctx context.Context, name string) error
 }
 
-// cleanupOldServices stops project services from previous deployments, with
-// one deliberate exception: it keeps the most recent prior `*-web` generation
-// alive as a grace fallback. If Caddy's compiled router lags the cutover by a
-// deploy (it can, under reload pressure), that retained generation lets a
-// stale request resolve to a working old build (200) instead of a
-// since-deleted upstream (502) — the post-cutover incident this guards. The
-// convergence reconciler reaps the retained generation once the new deployment
-// is confirmed serving on the data plane (worker.reapSupersededWeb); failing
-// that, the next deploy reaps it (it's no longer the *most recent* prior), so
-// at most one extra web generation ever lingers.
+type CleanupRouteStore interface {
+	GetProjectRoute(ctx context.Context, projectID int64) (*store.ProjectRoute, error)
+	ListProjectRouteDrains(ctx context.Context, projectID int64) ([]store.ProjectRouteDrain, error)
+}
+
+// cleanupOldServices stops services from previous generations. Router-mode
+// web services belong exclusively to acknowledged drain cleanup. Direct-mode
+// and legacy projects without route state preserve the bounded Caddy grace
+// behavior: retain only the newest prior web generation.
 //
 // Best-effort: per-service failures are logged and skipped. Never returns an
 // error; the deploy is already marked successful and traffic is on the new
@@ -35,25 +37,63 @@ func cleanupOldServices(
 	ctx context.Context,
 	log *slog.Logger,
 	d CleanupDocker,
+	routes CleanupRouteStore,
 	project store.Project,
 	dep store.Deployment,
 	out io.Writer,
 ) {
+	routerOwnsWeb := false
+	routerMode := false
+	route, routeErr := routes.GetProjectRoute(ctx, project.ID)
+	switch {
+	case errors.Is(routeErr, store.ErrNotFound):
+	case routeErr != nil:
+		routerOwnsWeb = true
+		log.Warn("cleanup: read project route; retaining old web services",
+			"project_id", project.ID, "error", routeErr)
+	case route != nil && route.Mode == store.ProjectRouteModeRouter:
+		routerMode = true
+		routerOwnsWeb = route.ActiveTarget.Target.Kind == routerproto.TargetHTTP
+		if !routerOwnsWeb {
+			drains, err := routes.ListProjectRouteDrains(ctx, project.ID)
+			if err != nil {
+				routerOwnsWeb = true
+				log.Warn("cleanup: read project drains; retaining old web services",
+					"project_id", project.ID, "error", err)
+			} else {
+				for _, drain := range drains {
+					if drain.State == store.ProjectRouteDrainDraining && drain.Target.Target.Kind == routerproto.TargetHTTP {
+						routerOwnsWeb = true
+						break
+					}
+				}
+			}
+		}
+	}
+
 	services, err := d.ListServicesForProject(ctx, project.ID)
 	if err != nil {
 		log.Warn("cleanup: list services", "project_id", project.ID, "error", err)
 		return
 	}
-	currentPrefix := project.Name + "-" + itoaSimple(dep.Number) + "-"
-	grace := graceWebService(services, project.Name, dep.Number)
-
+	grace := ""
+	if !routerOwnsWeb && !routerMode {
+		grace = graceWebService(services, project, dep.Number)
+	}
 	var stale []string
 	for _, s := range services {
-		if strings.HasPrefix(s.Name, currentPrefix) {
-			continue // current deployment — keep
+		if strings.HasPrefix(s.Name, "cobalt-router-") {
+			continue
 		}
-		if s.Name == grace {
-			continue // retained one cutover for grace
+		if s.ProjectID != 0 && s.ProjectID != project.ID {
+			continue
+		}
+		generation, serviceName, ok := serviceGeneration(s, project.Name)
+		if !ok || generation >= dep.Number {
+			continue
+		}
+		if serviceName == "web" && (routerOwnsWeb || s.Name == grace) {
+			continue
 		}
 		stale = append(stale, s.Name)
 	}
@@ -78,47 +118,46 @@ func cleanupOldServices(
 	}
 }
 
-// graceWebService returns the name of the most recent `*-web` service older
-// than currentNumber, or "" if there is none. That single generation is kept
-// alive briefly (see cleanupOldServices) so a router lagging the cutover serves
-// the previous build instead of 502ing. Only web services qualify — worker and
-// cron services have no public route, so there's nothing to fall back to.
-func graceWebService(services []docker.ServiceInfo, projectName string, currentNumber int) string {
+func graceWebService(services []docker.ServiceInfo, project store.Project, currentNumber int) string {
 	best := -1
 	var name string
-	for _, s := range services {
-		n, ok := docker.WebGeneration(projectName, s.Name)
-		if !ok || n >= currentNumber {
+	for _, service := range services {
+		if service.ProjectID != 0 && service.ProjectID != project.ID {
 			continue
 		}
-		if n > best {
-			best = n
-			name = s.Name
+		generation, serviceName, ok := serviceGeneration(service, project.Name)
+		if !ok || serviceName != "web" || generation >= currentNumber {
+			continue
+		}
+		if generation > best {
+			best = generation
+			name = service.Name
 		}
 	}
 	return name
 }
 
-// itoaSimple is a tiny replacement for strconv.Itoa to avoid the import.
-// (We keep this package's imports tight.)
-func itoaSimple(n int) string {
-	if n == 0 {
-		return "0"
+func serviceGeneration(service docker.ServiceInfo, projectName string) (int, string, bool) {
+	if service.DeploymentNumber > 0 && service.ServiceName != "" {
+		return service.DeploymentNumber, service.ServiceName, true
 	}
-	neg := n < 0
-	if neg {
-		n = -n
+	rest, ok := strings.CutPrefix(service.Name, projectName+"-")
+	if !ok {
+		return 0, "", false
 	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
+	number, name, ok := strings.Cut(rest, "-")
+	if !ok || name == "" {
+		return 0, "", false
 	}
-	if neg {
-		i--
-		buf[i] = '-'
+	generation, err := strconv.Atoi(number)
+	if err != nil || generation <= 0 {
+		return 0, "", false
 	}
-	return string(buf[i:])
+	if service.DeploymentNumber > 0 {
+		generation = service.DeploymentNumber
+	}
+	if service.ServiceName != "" {
+		name = service.ServiceName
+	}
+	return generation, name, true
 }

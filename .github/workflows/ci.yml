@@ -17,7 +17,29 @@ jobs:
       - run: go mod download
       - run: go vet ./...
       - run: go build ./...
-      - run: go test -race -count=1 ./...
+      - run: make test
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COBALT_INTEGRATION_ARTIFACTS: ${{ runner.temp }}/cobalt-integration-artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: true
+      - run: go mod download
+      - name: Run serialized real integration suite
+        run: make integration
+      - name: Upload integration failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobalt-integration-artifacts
+          path: ${{ runner.temp }}/cobalt-integration-artifacts
+          if-no-files-found: warn
 
   lint:
     runs-on: ubuntu-latest

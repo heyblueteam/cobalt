@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/heyblueteam/cobalt/internal/routerproto"
 	"github.com/heyblueteam/cobalt/internal/server/caddy"
 	"github.com/heyblueteam/cobalt/internal/server/cobaltfile"
 	"github.com/heyblueteam/cobalt/internal/server/docker"
+	"github.com/heyblueteam/cobalt/internal/server/routing"
 	"github.com/heyblueteam/cobalt/internal/server/store"
 	"github.com/heyblueteam/cobalt/pkg/cobaltapi"
 )
@@ -21,24 +23,26 @@ import (
 // upstream identified in the deploy-flow audit (PATCH verify, healthcheck
 // status, two-phase commit, build cache isolation).
 type Orchestrator struct {
-	DB        *store.DB
-	Docker    *docker.Client
-	Caddy     *caddy.Client
-	Preparer  Preparer
-	Builder   Builder
-	DataDir   string
-	Log       *slog.Logger
-	LogWriter io.Writer // where build / hook stdout flows; usually a per-deploy log file
+	DB       *store.DB
+	Docker   *docker.Client
+	Caddy    *caddy.Client
+	Preparer Preparer
+	Builder  Builder
+	Routing  RouteManager
+	// RouterImage is the configured daemon/router release used by static
+	// volume helper containers. It is consulted only for router-mode static
+	// targets; direct and no-route deployments do not require a router volume.
+	RouterImage string
+	DataDir     string
+	Log         *slog.Logger
+	LogWriter   io.Writer // where build / hook stdout flows; usually a per-deploy log file
 	// CronManager, when non-nil, is reconciled after every successful
 	// cutover so the just-deployed cobaltfile's `type: cron` services
 	// get registered with the scheduler. nil in unit tests that don't
 	// exercise the cron path.
 	CronManager CronReconciler
-	// DataPlaneProber, when non-nil, gates each container cutover on a real
-	// request through Caddy's own listener confirming the running router
-	// serves the new deployment (not just the admin config tree, which can
-	// lag). Production wires the docker client; left nil in unit tests that
-	// don't exercise the data-plane gate, so the cutover path stays hermetic.
+	// DataPlaneProber is retained for wiring compatibility with the Caddy
+	// reconciler. Routing owns deployment-time public data-plane verification.
 	DataPlaneProber ReadinessProber
 }
 
@@ -129,17 +133,13 @@ func (o *Orchestrator) Run(ctx context.Context, dep store.Deployment) (err error
 		}
 	}
 
-	// Preflight: a `web` service needs at least one domain attached so
-	// commitCaddySwap has somewhere to point traffic. Without this
-	// check the deploy builds the image, starts services, then dies at
-	// the swap step with a confusing `unknown object ID
-	// cobalt-project-handler-N`. Fail early with an actionable error.
+	// Preflight: a public `web` service needs at least one domain attached so
+	// the routing manager has somewhere to verify traffic. Fail before building
+	// rather than after the candidate has already started.
 	//
 	// Exception: `exposedInternally: true` web services are
 	// deliberately internal-only — other projects reach them via the
-	// cobalt-main DNS alias `{project}-{service}`, never via Caddy /
-	// a public domain. The swap step is skipped for these too, so the
-	// "no domain → broken swap" rationale doesn't apply.
+	// cobalt-main DNS alias `{project}-{service}`, never via a public domain.
 	if web, hasWeb := ws.Cobaltfile.Services["web"]; hasWeb && !web.ExposedInternally {
 		domains, err := o.DB.ListDomainsForProject(ctx, project.ID)
 		if err != nil {
@@ -160,12 +160,12 @@ func (o *Orchestrator) Run(ctx context.Context, dep store.Deployment) (err error
 	}
 	log.Info("build complete", "services", len(built))
 
-	return o.cutover(ctx, log, project, dep, built, ws.Cobaltfile, envVars, out)
+	return o.cutover(ctx, log, project, dep, built, ws.Cobaltfile, ws.Path, envVars, out)
 }
 
 // Cutover runs the post-build phase of a deployment: ensure networks,
 // run generators + before-hook, start docker services, wait healthy,
-// swap Caddy, run the after-hook, clean up old services. This is the
+// cut over routing, run the after-hook, clean up old services. This is the
 // shared path between a fresh deploy (called internally from Run) and
 // a rollback (which calls Cutover directly with services reconstructed
 // from a prior deployment's cached image).
@@ -187,7 +187,7 @@ func (o *Orchestrator) Cutover(
 	if dep.RollbackOf != nil {
 		log = log.With("rollback_of", *dep.RollbackOf)
 	}
-	return o.cutover(ctx, log, project, dep, built, cf, envVars, out)
+	return o.cutover(ctx, log, project, dep, built, cf, "", envVars, out)
 }
 
 func (o *Orchestrator) cutover(
@@ -197,16 +197,38 @@ func (o *Orchestrator) cutover(
 	dep store.Deployment,
 	built []BuiltService,
 	cf *cobaltfile.Cobaltfile,
+	workspacePath string,
 	envVars map[string]string,
 	out io.Writer,
-) error {
+) (resultErr error) {
 	if err := EnsureMainNetwork(ctx, o.Docker); err != nil {
 		return fmt.Errorf("deploy: ensure main network: %w", err)
 	}
 
-	staticDir := o.Caddy.StaticSiteDeploymentPath(project.Name, dep.Number)
-	if _, err := runGenerators(ctx, o.Docker, *project, dep, built, envVars, staticDir, out, out); err != nil {
-		return fmt.Errorf("deploy: generators: %w", err)
+	target, err := routeTarget(*project, dep, cf)
+	if err != nil {
+		return err
+	}
+	staticStaged := false
+	retainStatic := false
+	if target.Kind == routerproto.TargetStatic {
+		staticStaged, err = o.projectUsesRouter(ctx, project.ID)
+		if err != nil {
+			return err
+		}
+	}
+	defer func() {
+		if !staticStaged || retainStatic || resultErr == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := o.Docker.RemoveRouterStaticKey(cleanupCtx, project.ID, dep.ID, o.RouterImage); err != nil {
+			log.Warn("remove failed static candidate", "error", err)
+		}
+	}()
+	if err := o.stageStaticTarget(ctx, *project, dep, target, cf, workspacePath, built, envVars, out, out); err != nil {
+		return fmt.Errorf("deploy: static staging: %w", err)
 	}
 
 	if err := runBeforeHook(ctx, o.Docker, *project, dep, cf, envVars, out, out); err != nil {
@@ -249,29 +271,54 @@ func (o *Orchestrator) cutover(
 		return err
 	}
 
-	// PHASE 2 — commit. Caddy cutover, atomic from the public's POV.
+	// PHASE 2 — commit. Routing owns both stable-router and direct-mode
+	// cutover, including public data-plane verification and compensation.
 
 	fmt.Fprintf(out, "🌍 routing traffic to deployment #%d\n", dep.Number)
-	if err := commitCaddySwap(ctx, o.Caddy, o.DB, *project, dep, cf); err != nil {
-		// Try to revert; whether or not revert succeeds, kill the new
-		// services so they don't linger.
-		fmt.Fprintf(out, "↩️  traffic swap failed, reverting\n")
-		revertCaddySwap(context.Background(), log, o.Caddy, o.DB, *project, cf)
+	domains, err := o.DB.ListPrimaryDomainsForProject(ctx, project.ID)
+	if err != nil {
 		_ = stopServices(context.Background(), o.Docker, startedServices)
-		return fmt.Errorf("deploy: commit caddy: %w", err)
+		return fmt.Errorf("deploy: list primary domains: %w", err)
 	}
-
-	// Confirm the *running* router — not just the admin config tree — actually
-	// serves the new deployment before declaring success. Under reload pressure
-	// Caddy's admin API can report the new upstream while the compiled router
-	// still dials the old (now-deleted) container, 502ing every fresh request.
-	if o.DataPlaneProber != nil {
-		if err := waitDataPlaneServing(ctx, o.DataPlaneProber, o.DB, *project, dep, cf, log, out); err != nil {
-			fmt.Fprintf(out, "↩️  data-plane verify failed, reverting\n")
-			revertCaddySwap(context.Background(), log, o.Caddy, o.DB, *project, cf)
-			_ = stopServices(context.Background(), o.Docker, startedServices)
-			return fmt.Errorf("deploy: %w", err)
+	if o.Routing == nil {
+		_ = stopServices(context.Background(), o.Docker, startedServices)
+		return fmt.Errorf("deploy: routing manager is not configured")
+	}
+	result, cutoverErr := o.Routing.Cutover(ctx, routing.CutoverRequest{
+		Project:    *project,
+		Deployment: dep,
+		Target:     target,
+		Domains:    domains,
+	})
+	switch result.CandidateDisposition {
+	case routing.Active:
+		retainStatic = true
+		if cutoverErr != nil {
+			log.Warn("routing cutover reported an error after activation; continuing with active candidate",
+				"revision", result.Revision, "error", cutoverErr)
 		}
+	case routing.SafeToRemove:
+		if cutoverErr == nil {
+			cutoverErr = fmt.Errorf("routing returned %q without an error", result.CandidateDisposition)
+		}
+		_ = stopServices(context.Background(), o.Docker, startedServices)
+		return fmt.Errorf("deploy: routing cutover: %w", cutoverErr)
+	case routing.MustRetain:
+		retainStatic = true
+		if cutoverErr == nil {
+			cutoverErr = fmt.Errorf("routing returned %q without an error", result.CandidateDisposition)
+		}
+		log.Error("routing cutover failed; retaining candidate service and network for reconciliation",
+			"revision", result.Revision, "error", cutoverErr)
+		fmt.Fprintf(out, "⚠️  routing state is ambiguous; retaining deployment #%d for reconciliation\n", dep.Number)
+		return fmt.Errorf("deploy: routing cutover: %w", cutoverErr)
+	default:
+		if cutoverErr == nil {
+			cutoverErr = fmt.Errorf("routing returned unknown candidate disposition %q", result.CandidateDisposition)
+		}
+		log.Error("routing cutover failed with unknown disposition; retaining candidate for safety",
+			"disposition", result.CandidateDisposition, "revision", result.Revision, "error", cutoverErr)
+		return fmt.Errorf("deploy: routing cutover: %w", cutoverErr)
 	}
 	fmt.Fprintf(out, "✅ traffic swap verified\n")
 
@@ -284,7 +331,7 @@ func (o *Orchestrator) cutover(
 	}
 
 	// POST-SUCCESS — clean up old services. Best effort.
-	cleanupOldServices(context.Background(), log, o.Docker, *project, dep, out)
+	cleanupOldServices(context.Background(), log, o.Docker, o.DB, *project, dep, out)
 
 	// Cron reconciliation: register / update / remove project crons
 	// declared in the just-cut-over cobaltfile. Best effort; failure

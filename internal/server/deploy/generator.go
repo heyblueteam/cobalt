@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,13 @@ import (
 // GeneratorRunner is the docker subset runGenerators needs.
 type GeneratorRunner interface {
 	Run(ctx context.Context, opts docker.RunOpts) error
+}
+
+type RouterGeneratorRunner interface {
+	PrepareRouterStaticStaging(ctx context.Context, projectID, deploymentID int64, image string) error
+	RunRouterStaticGenerator(ctx context.Context, projectID, deploymentID int64, opts docker.RunOpts) error
+	PublishRouterStaticStaging(ctx context.Context, projectID, deploymentID int64, image string) error
+	RemoveRouterStaticStaging(ctx context.Context, projectID, deploymentID int64, image string) error
 }
 
 // runGenerators executes every cobaltfile service of type=generator. Each
@@ -51,27 +59,14 @@ func runGenerators(
 			}
 			createdDir = true
 		}
-		opts := docker.RunOpts{
-			ProjectID:        project.ID,
-			ProjectName:      project.Name,
-			ServiceName:      b.Name,
-			DeploymentNumber: dep.Number,
-			ContainerName:    docker.ServiceName(project.Name, dep.Number, b.Name) + "-gen",
-			Image:            b.ImageTag,
-			Command:          []string{"sh", "-c", b.Service.Command},
-			EnvVars:          envVars,
-			Networks:         []string{MainNetworkName},
-			ExtraParams:      docker.SplitParams(b.Service.ExtraRunParams),
+		opts := generatorRunOpts(project, dep, b, envVars, stdout, stderr)
+		opts.Volumes = []docker.ServiceVolume{
 			// Bind-mount the host output dir so generated files survive
 			// container exit. We can't use ServiceVolume (named volumes)
 			// here — Caddy needs to read directly from the host path.
-			Volumes: []docker.ServiceVolume{
-				{VolumeName: staticDir, DestinationPath: "/output"},
-			},
-			WorkDir: "/output",
-			Stdout:  stdout,
-			Stderr:  stderr,
+			{VolumeName: staticDir, DestinationPath: "/output"},
 		}
+		opts.WorkDir = "/output"
 		fmt.Fprintf(stdout, "🛠  running generator %q\n", b.Name)
 		t0 := time.Now()
 		if err := d.Run(ctx, opts); err != nil {
@@ -84,4 +79,83 @@ func runGenerators(
 		return "", nil // no generator declared
 	}
 	return staticDir, nil
+}
+
+// runRouterGenerators writes generator output into an isolated volume subpath,
+// then publishes that directory only after every generator succeeds. Failure
+// cleanup uses a fresh bounded context so cancellation cannot strand a writable
+// staging directory.
+func runRouterGenerators(
+	ctx context.Context,
+	d RouterGeneratorRunner,
+	project store.Project,
+	dep store.Deployment,
+	built []BuiltService,
+	envVars map[string]string,
+	helperImage string,
+	stdout, stderr io.Writer,
+) (err error) {
+	if err := d.PrepareRouterStaticStaging(ctx, project.ID, dep.ID, helperImage); err != nil {
+		return fmt.Errorf("deploy.runRouterGenerators: prepare output: %w", err)
+	}
+	published := false
+	defer func() {
+		if published {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if cleanupErr := d.RemoveRouterStaticStaging(cleanupCtx, project.ID, dep.ID, helperImage); cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("cleanup router generator output: %w", cleanupErr))
+		}
+	}()
+
+	ran := false
+	for _, b := range built {
+		if b.Service.Type != cobaltfile.TypeGenerator {
+			continue
+		}
+		ran = true
+		if b.Service.Command == "" {
+			return fmt.Errorf("deploy.runRouterGenerators: %q is type=generator but has no command", b.Name)
+		}
+		opts := generatorRunOpts(project, dep, b, envVars, stdout, stderr)
+		fmt.Fprintf(stdout, "🛠  running generator %q\n", b.Name)
+		t0 := time.Now()
+		if err := d.RunRouterStaticGenerator(ctx, project.ID, dep.ID, opts); err != nil {
+			return fmt.Errorf("deploy.runRouterGenerators %q: %w", b.Name, err)
+		}
+		fmt.Fprintf(stdout, "✅ generator %q complete (%s)\n", b.Name, time.Since(t0).Round(time.Second))
+	}
+	if !ran {
+		return errors.New("deploy.runRouterGenerators: no generator declared")
+	}
+	if err := d.PublishRouterStaticStaging(ctx, project.ID, dep.ID, helperImage); err != nil {
+		return fmt.Errorf("deploy.runRouterGenerators: publish output: %w", err)
+	}
+	published = true
+	return nil
+}
+
+func generatorRunOpts(
+	project store.Project,
+	dep store.Deployment,
+	b BuiltService,
+	envVars map[string]string,
+	stdout, stderr io.Writer,
+) docker.RunOpts {
+	return docker.RunOpts{
+		ProjectID:        project.ID,
+		ProjectName:      project.Name,
+		ServiceName:      b.Name,
+		DeploymentNumber: dep.Number,
+		ContainerName:    docker.ServiceName(project.Name, dep.Number, b.Name) + "-gen",
+		Image:            b.ImageTag,
+		Command:          []string{"sh", "-c", b.Service.Command},
+		EnvVars:          envVars,
+		Networks:         []string{MainNetworkName},
+		ExtraParams:      docker.SplitParams(b.Service.ExtraRunParams),
+		Stdout:           stdout,
+		Stderr:           stderr,
+	}
 }

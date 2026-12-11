@@ -66,9 +66,9 @@ func TestListNetworksForProject_Parses(t *testing.T) {
 	r := newFakeRunner()
 	r.answerStdout(
 		"network ls --filter label=cobalt.project.id=7",
-		"cobalt-project-api-3\n"+
-			"cobalt-project-api-4\n"+
-			"cobalt-project-api-7\n",
+		"cobalt-project-api-3\t7\t3\n"+
+			"cobalt-project-api-4\t7\t4\n"+
+			"cobalt-project-api-7\t7\t7\n",
 	)
 	c := NewWithRunner(r)
 	got, err := c.ListNetworksForProject(context.Background(), 7, "api")
@@ -84,20 +84,21 @@ func TestListNetworksForProject_Parses(t *testing.T) {
 	if got[2].DeploymentNumber != 7 {
 		t.Errorf("[2]: %+v", got[2])
 	}
+	if !argSequence(r.lastCall().Args, "--filter", "label=cobalt.deployment.number") {
+		t.Errorf("missing deployment label filter: %v", r.lastCall().Args)
+	}
 }
 
-// Project names with hyphens (e.g. "dev-api", "white-label") are common —
-// the suffix-extract must use the full project-name prefix, not split on '-'.
-func TestListNetworksForProject_HyphenatedProjectName(t *testing.T) {
+func TestListNetworksForProject_DiscoversNetworksCreatedBeforeRename(t *testing.T) {
 	t.Parallel()
 	r := newFakeRunner()
 	r.answerStdout(
 		"network ls --filter label=cobalt.project.id=42",
-		"cobalt-project-dev-api-501\n"+
-			"cobalt-project-dev-api-502\n",
+		"cobalt-project-old-api-501\t42\t501\n"+
+			"cobalt-project-current-api-502\t42\t502\n",
 	)
 	c := NewWithRunner(r)
-	got, err := c.ListNetworksForProject(context.Background(), 42, "dev-api")
+	got, err := c.ListNetworksForProject(context.Background(), 42, "current-api")
 	if err != nil {
 		t.Fatalf("ListNetworksForProject: %v", err)
 	}
@@ -119,12 +120,17 @@ func TestListNetworksForProject_SkipsNonMatching(t *testing.T) {
 	r := newFakeRunner()
 	r.answerStdout(
 		"network ls --filter label=cobalt.project.id=7",
-		"cobalt-project-api-3\n"+
-			"cobalt-project-api-notanumber\n"+ // bad suffix
-			"cobalt-other-api-5\n"+ // wrong prefix
-			"cobalt-project-otherproject-9\n"+ // different project
+		"cobalt-project-old-api-3\t7\t3\n"+
+			"cobalt-project-old-api-notanumber\t7\tnotanumber\n"+ // bad deployment label
+			"cobalt-other-api-5\t7\t5\n"+ // wrong prefix
+			"cobalt-project-old-api-9\t8\t9\n"+ // wrong owner
+			"cobalt-project-old-api-10\t7\t9\n"+ // name/label mismatch
+			"cobalt-project-old-api-11\t\t11\n"+ // missing owner label
+			"cobalt-project-old-api-12\t7\t\n"+ // missing deployment label
+			"cobalt-project-old-api-13\t7\t013\n"+ // non-canonical deployment label
+			"cobalt-project-old-api-14\t7\n"+ // malformed row
 			"\n"+ // empty line
-			"cobalt-project-api-4\n",
+			"cobalt-project-current-api-4\t7\t4\n",
 	)
 	c := NewWithRunner(r)
 	got, _ := c.ListNetworksForProject(context.Background(), 7, "api")

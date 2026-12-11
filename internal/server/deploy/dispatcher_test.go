@@ -314,7 +314,7 @@ func TestRecoverOnBoot(t *testing.T) {
 	successID, _, _ := NewQueue(db).Enqueue(ctx, EnqueueRequest{ProjectID: pid})
 	_ = db.SetDeploymentStatus(ctx, successID, cobaltapi.StateSuccess)
 
-	if err := RecoverOnBoot(ctx, db, quietLogger()); err != nil {
+	if err := RecoverOnBoot(ctx, db, newFakeBootRouteManager(), quietLogger()); err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
 

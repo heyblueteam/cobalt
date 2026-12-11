@@ -67,13 +67,14 @@ func (c *Client) DisconnectNetwork(ctx context.Context, networkName, containerNa
 // given project, parsed into structured form. Networks whose names don't
 // match the cobalt-project-{name}-{n} convention are skipped.
 //
-// Filtering is by label rather than name prefix so we never touch
-// unlabeled networks (host bridges, ingress, disco leftovers from before
-// cutover, hand-created networks).
-func (c *Client) ListNetworksForProject(ctx context.Context, projectID int64, projectName string) ([]NetworkInfo, error) {
+// Ownership and deployment identity come only from immutable labels. The
+// current project name is deliberately ignored so cleanup still discovers
+// networks created before a project rename.
+func (c *Client) ListNetworksForProject(ctx context.Context, projectID int64, _ string) ([]NetworkInfo, error) {
 	args := []string{"network", "ls"}
-	args = withFilterFlags(args, FilterByProjectID(projectID))
-	args = append(args, "--format", "{{.Name}}")
+	filters := append(FilterByProjectID(projectID), "label="+LabelDeploymentNumber)
+	args = withFilterFlags(args, filters)
+	args = append(args, "--format", `{{.Name}}\t{{.Label "`+LabelProjectID+`"}}\t{{.Label "`+LabelDeploymentNumber+`"}}`)
 	out, err := c.output(ctx, args...)
 	if err != nil {
 		return nil, err
@@ -81,19 +82,30 @@ func (c *Client) ListNetworksForProject(ctx context.Context, projectID int64, pr
 	if len(out) == 0 {
 		return nil, nil
 	}
-	prefix := "cobalt-project-" + projectName + "-"
+	wantProjectID := strconv.FormatInt(projectID, 10)
+	const prefix = "cobalt-project-"
 	var nets []NetworkInfo
 	for _, line := range strings.Split(string(out), "\n") {
-		name := strings.TrimSpace(line)
-		if name == "" {
+		fields := strings.Split(strings.TrimSpace(line), "\t")
+		if len(fields) != 3 {
 			continue
 		}
-		if !strings.HasPrefix(name, prefix) {
+		name := strings.TrimSpace(fields[0])
+		owner := strings.TrimSpace(fields[1])
+		deployment := strings.TrimSpace(fields[2])
+		if name == "" || owner != wantProjectID {
 			continue
 		}
-		suffix := name[len(prefix):]
-		num, err := strconv.Atoi(suffix)
-		if err != nil {
+		num, err := strconv.Atoi(deployment)
+		if err != nil || num <= 0 || deployment != strconv.Itoa(num) {
+			continue
+		}
+		suffix := "-" + deployment
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		resourceProjectName := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+		if resourceProjectName == "" || NetworkName(resourceProjectName, num) != name {
 			continue
 		}
 		nets = append(nets, NetworkInfo{Name: name, DeploymentNumber: num})

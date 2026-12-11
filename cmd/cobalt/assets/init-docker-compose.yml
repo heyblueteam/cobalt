@@ -108,6 +108,14 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       COBALT_DATA_DIR: ${COBALT_DATA_DIR}
+    # cobalt-control is a private encrypted external overlay. Only this
+    # daemon and dynamically-created per-project routers join it; it is never
+    # published through host ports or shared with Caddy, rqlite, or apps.
+    networks:
+      default:
+      cobalt-control:
+        aliases:
+          - cobalt
     secrets:
       # Mounted as tmpfs at /run/secrets/cobalt_encryption_key. The
       # bytes live in the swarm Raft log (Docker-encrypted at rest)
@@ -125,6 +133,8 @@ services:
     command: >
       server
       --addr 0.0.0.0:8080
+      --router-control-addr 0.0.0.0:8090
+      --router-control-url http://cobalt:8090
       --rqlite-url http://rqlite:4001
       --data-dir ${COBALT_DATA_DIR}
       --caddy-socket /cobalt/caddy-socket/caddy.sock
@@ -137,6 +147,9 @@ networks:
   cobalt-main:
     external: true
     name: cobalt-main
+  cobalt-control:
+    external: true
+    name: cobalt-control
 
 volumes:
   cobalt-data:

@@ -275,6 +275,29 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &he) && he.Status == http.StatusNotFound
 }
 
+// redactErrorSecrets removes credential values from errors returned by an
+// admin operation whose request body contained a secret. Caddy normally does
+// not echo request bodies, but validation proxies and test doubles can; callers
+// must be able to log returned errors without leaking router credentials.
+func redactErrorSecrets(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	redact := func(s string) string {
+		for _, secret := range secrets {
+			if secret != "" {
+				s = strings.ReplaceAll(s, secret, "[REDACTED]")
+			}
+		}
+		return s
+	}
+	var he *HTTPError
+	if errors.As(err, &he) {
+		return &HTTPError{Status: he.Status, Body: redact(he.Body)}
+	}
+	return errors.New(redact(err.Error()))
+}
+
 func parseHTTPError(resp *http.Response) error {
 	const max = 4 << 10
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, max))

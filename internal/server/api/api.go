@@ -59,6 +59,9 @@ type Handler struct {
 	// handlers (`crons list`, project-delete cleanup). nil disables
 	// cron-related endpoints, which return empty lists.
 	CronManager CronManager
+	// Routing owns stable-router status and project lifecycle reconciliation.
+	// nil preserves the legacy direct-routing behavior in focused tests.
+	Routing RoutingLifecycle
 }
 
 // CronManager is the subset of *worker.CronManager the API needs.
@@ -93,6 +96,7 @@ type HandlerOpts struct {
 	PublicHost  string
 	Version     string
 	CronManager CronManager
+	Routing     RoutingLifecycle
 
 	// Sys overrides the host-stats sampler factory. nil means "sample
 	// the real host" (/proc + statfs on / and DataDir).
@@ -134,6 +138,7 @@ func NewHandler(opts HandlerOpts) *Handler {
 		Version:     opts.Version,
 		StartedAt:   time.Now(),
 		CronManager: opts.CronManager,
+		Routing:     opts.Routing,
 		Sys:         sys,
 	}
 }

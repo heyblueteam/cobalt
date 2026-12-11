@@ -1,0 +1,21 @@
+{
+  "version": "1.0",
+  "name": "router-app",
+  "services": {
+    "web": {
+      "type": "container",
+      "image": "default",
+      "port": 8080,
+      "health": {
+        "command": "wget -q -O /dev/null http://127.0.0.1:8080/ready || sleep 600"
+      },
+      "extraSwarmParams": "--health-timeout 10m"
+    }
+  },
+  "images": {
+    "default": {
+      "dockerfile": "Dockerfile",
+      "context": "."
+    }
+  }
+}

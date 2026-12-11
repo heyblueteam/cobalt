@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/heyblueteam/cobalt/internal/output"
@@ -139,5 +140,43 @@ func TestInitCommand_NoCaddyfileRequiresComposeFile(t *testing.T) {
 	}
 	if !contains(err.Error(), "--no-caddyfile requires --compose-file") {
 		t.Errorf("expected error to mention --no-caddyfile requires --compose-file; got %v", err)
+	}
+}
+
+func TestInitRouterControlNetworkAndTemplate(t *testing.T) {
+	t.Parallel()
+
+	for _, fragment := range []string{
+		"--driver overlay",
+		"--attachable",
+		"--opt encrypted",
+		"--label cobalt.network=control",
+		"cobalt-control",
+	} {
+		if !strings.Contains(ensureCobaltControlNetworkCommand, fragment) {
+			t.Errorf("control-network ensure command missing %q", fragment)
+		}
+	}
+
+	for _, fragment := range []string{
+		"--router-control-addr 0.0.0.0:8090",
+		"--router-control-url http://cobalt:8090",
+		"cobalt-control:",
+		"aliases:",
+		"- cobalt",
+		"name: cobalt-control",
+	} {
+		if !strings.Contains(initComposeTemplate, fragment) {
+			t.Errorf("init compose template missing %q", fragment)
+		}
+	}
+	if strings.Contains(initComposeTemplate, "--router-image") {
+		t.Error("init compose must derive the router image from the live daemon service so upgrades cannot pin old routers")
+	}
+	if strings.Contains(initComposeTemplate, "published: 8090") || strings.Contains(initComposeTemplate, "8090:8090") {
+		t.Error("router-control port must not be published by the init compose template")
+	}
+	if count := strings.Count(initComposeTemplate, "      cobalt-control:"); count != 1 {
+		t.Errorf("service-level cobalt-control attachments: got %d, want only the cobalt daemon", count)
 	}
 }

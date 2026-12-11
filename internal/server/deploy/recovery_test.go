@@ -3,10 +3,14 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/heyblueteam/cobalt/internal/routerproto"
+	"github.com/heyblueteam/cobalt/internal/server/routing"
 	"github.com/heyblueteam/cobalt/internal/server/store"
 	"github.com/heyblueteam/cobalt/pkg/cobaltapi"
 )
@@ -47,6 +51,36 @@ func statusOf(t *testing.T, db *store.DB, id int64) cobaltapi.State {
 	return d.Status
 }
 
+type fakeBootRouteManager struct {
+	dispositions map[int64]routing.RecoveryDisposition
+	errors       map[int64]error
+	recovered    []int64
+	cleaned      []int64
+}
+
+func newFakeBootRouteManager() *fakeBootRouteManager {
+	return &fakeBootRouteManager{
+		dispositions: make(map[int64]routing.RecoveryDisposition),
+		errors:       make(map[int64]error),
+	}
+}
+
+func (f *fakeBootRouteManager) RecoverDeployment(_ context.Context, deployment store.Deployment) (routing.RecoveryDisposition, error) {
+	f.recovered = append(f.recovered, deployment.ID)
+	if err := f.errors[deployment.ID]; err != nil {
+		return "", err
+	}
+	if disposition := f.dispositions[deployment.ID]; disposition != "" {
+		return disposition, nil
+	}
+	return routing.RecoveryNoTransition, nil
+}
+
+func (f *fakeBootRouteManager) CleanupDrains(_ context.Context, projectID int64) error {
+	f.cleaned = append(f.cleaned, projectID)
+	return nil
+}
+
 func TestRecoverOnBoot_NoActiveIsNoop(t *testing.T) {
 	t.Parallel()
 	db, _, ids := recoveryHarness(
@@ -55,7 +89,7 @@ func TestRecoverOnBoot_NoActiveIsNoop(t *testing.T) {
 		cobaltapi.StateFailed,
 		cobaltapi.StateCanceled,
 	)
-	if err := RecoverOnBoot(context.Background(), db, quietLog()); err != nil {
+	if err := RecoverOnBoot(context.Background(), db, newFakeBootRouteManager(), quietLog()); err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
 	// All terminal deployments must be untouched.
@@ -74,7 +108,7 @@ func TestRecoverOnBoot_NoActiveIsNoop(t *testing.T) {
 func TestRecoverOnBoot_QueuedIsLeftAlone(t *testing.T) {
 	t.Parallel()
 	db, _, ids := recoveryHarness(t, cobaltapi.StateQueued)
-	if err := RecoverOnBoot(context.Background(), db, quietLog()); err != nil {
+	if err := RecoverOnBoot(context.Background(), db, newFakeBootRouteManager(), quietLog()); err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
 	if got := statusOf(t, db, ids[0]); got != cobaltapi.StateQueued {
@@ -92,13 +126,17 @@ func TestRecoverOnBoot_MarksAllActiveStatesFailed(t *testing.T) {
 		cobaltapi.StateBuilding,
 		cobaltapi.StateSwapping,
 	)
-	if err := RecoverOnBoot(context.Background(), db, quietLog()); err != nil {
+	routes := newFakeBootRouteManager()
+	if err := RecoverOnBoot(context.Background(), db, routes, quietLog()); err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
 	for i, id := range ids {
 		if got := statusOf(t, db, id); got != cobaltapi.StateFailed {
 			t.Errorf("active deploy %d ended at %q, want failed", i, got)
 		}
+	}
+	if want := []int64{ids[2]}; !slices.Equal(routes.recovered, want) {
+		t.Fatalf("router recovery calls = %v, want only swapping deployment %v", routes.recovered, want)
 	}
 }
 
@@ -109,7 +147,7 @@ func TestRecoverOnBoot_MarksAllActiveStatesFailed(t *testing.T) {
 func TestRecoverOnBoot_StampsFinishedAt(t *testing.T) {
 	t.Parallel()
 	db, _, ids := recoveryHarness(t, cobaltapi.StateBuilding)
-	if err := RecoverOnBoot(context.Background(), db, quietLog()); err != nil {
+	if err := RecoverOnBoot(context.Background(), db, newFakeBootRouteManager(), quietLog()); err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
 	d, err := db.GetDeployment(context.Background(), ids[0])
@@ -135,7 +173,7 @@ func TestRecoverOnBoot_LogsContainPreviousStatus(t *testing.T) {
 	)
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	if err := RecoverOnBoot(context.Background(), db, log); err != nil {
+	if err := RecoverOnBoot(context.Background(), db, newFakeBootRouteManager(), log); err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
 	out := buf.String()
@@ -159,7 +197,7 @@ func TestRecoverOnBoot_LogsContainPreviousStatus(t *testing.T) {
 func TestRecoverOnBoot_NilLoggerOK(t *testing.T) {
 	t.Parallel()
 	db, _, ids := recoveryHarness(t, cobaltapi.StateBuilding)
-	if err := RecoverOnBoot(context.Background(), db, nil); err != nil {
+	if err := RecoverOnBoot(context.Background(), db, newFakeBootRouteManager(), nil); err != nil {
 		t.Fatalf("RecoverOnBoot(nil log): %v", err)
 	}
 	if got := statusOf(t, db, ids[0]); got != cobaltapi.StateFailed {
@@ -180,7 +218,7 @@ func TestRecoverOnBoot_MixedBatch(t *testing.T) {
 		cobaltapi.StateSwapping, // 4 — fail
 		cobaltapi.StateFailed,   // 5 — keep
 	)
-	if err := RecoverOnBoot(context.Background(), db, quietLog()); err != nil {
+	if err := RecoverOnBoot(context.Background(), db, newFakeBootRouteManager(), quietLog()); err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
 	want := []cobaltapi.State{
@@ -195,5 +233,97 @@ func TestRecoverOnBoot_MixedBatch(t *testing.T) {
 		if got := statusOf(t, db, ids[i]); got != w {
 			t.Errorf("deployment %d: got %q, want %q", i, got, w)
 		}
+	}
+}
+
+func TestRecoverOnBoot_CommittedTransitionCanBecomeSuccess(t *testing.T) {
+	t.Parallel()
+	db, _, ids := recoveryHarness(t, cobaltapi.StateSwapping)
+	routes := newFakeBootRouteManager()
+	routes.dispositions[ids[0]] = routing.RecoverySucceeded
+
+	if err := RecoverOnBoot(context.Background(), db, routes, quietLog()); err != nil {
+		t.Fatalf("RecoverOnBoot: %v", err)
+	}
+	if got := statusOf(t, db, ids[0]); got != cobaltapi.StateSuccess {
+		t.Fatalf("status = %q, want success", got)
+	}
+}
+
+func TestRecoverOnBoot_UnresolvedTransitionStaysActiveAndSkipsCleanup(t *testing.T) {
+	t.Parallel()
+	db, projectID, ids := recoveryHarness(t, cobaltapi.StateSwapping)
+	ensureRouterRoute(t, db, projectID)
+	routes := newFakeBootRouteManager()
+	routes.errors[ids[0]] = errors.New("observation unknown")
+
+	err := RecoverOnBoot(context.Background(), db, routes, quietLog())
+	if err == nil || !strings.Contains(err.Error(), "observation unknown") {
+		t.Fatalf("RecoverOnBoot error = %v", err)
+	}
+	if got := statusOf(t, db, ids[0]); got != cobaltapi.StateSwapping {
+		t.Fatalf("unresolved status = %q, want swapping", got)
+	}
+	if slices.Contains(routes.cleaned, projectID) {
+		t.Fatalf("ambiguous project cleanup ran: %v", routes.cleaned)
+	}
+}
+
+func TestRecoverOnBoot_ResumesDurableDrainCleanup(t *testing.T) {
+	t.Parallel()
+	db, projectID, ids := recoveryHarness(t, cobaltapi.StateSwapping)
+	ensureRouterRoute(t, db, projectID)
+	routes := newFakeBootRouteManager()
+	routes.dispositions[ids[0]] = routing.RecoveryFailed
+
+	if err := RecoverOnBoot(context.Background(), db, routes, quietLog()); err != nil {
+		t.Fatalf("RecoverOnBoot: %v", err)
+	}
+	if !slices.Contains(routes.cleaned, projectID) {
+		t.Fatalf("durable drain cleanup was not resumed: %v", routes.cleaned)
+	}
+}
+
+type lostStatusResponseStore struct {
+	*store.DB
+	lost bool
+}
+
+func (s *lostStatusResponseStore) SetDeploymentStatus(ctx context.Context, deploymentID int64, status cobaltapi.State) error {
+	err := s.DB.SetDeploymentStatus(ctx, deploymentID, status)
+	if err == nil && status.IsTerminal() && !s.lost {
+		s.lost = true
+		return errors.New("response lost after commit")
+	}
+	return err
+}
+
+func TestRecoverOnBoot_AcceptsLostTerminalWriteResponse(t *testing.T) {
+	t.Parallel()
+	db, _, ids := recoveryHarness(t, cobaltapi.StateBuilding)
+	wrapped := &lostStatusResponseStore{DB: db}
+
+	if err := RecoverOnBoot(context.Background(), wrapped, newFakeBootRouteManager(), quietLog()); err != nil {
+		t.Fatalf("RecoverOnBoot: %v", err)
+	}
+	if got := statusOf(t, db, ids[0]); got != cobaltapi.StateFailed {
+		t.Fatalf("status = %q, want failed", got)
+	}
+	if err := RecoverOnBoot(context.Background(), wrapped, newFakeBootRouteManager(), quietLog()); err != nil {
+		t.Fatalf("idempotent RecoverOnBoot: %v", err)
+	}
+}
+
+func ensureRouterRoute(t *testing.T, db *store.DB, projectID int64) {
+	t.Helper()
+	target, err := store.NewRouteTarget(routerproto.TargetV1{Kind: routerproto.TargetNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnsureProjectRoute(context.Background(), store.EnsureProjectRouteParams{
+		ProjectID: projectID, Mode: store.ProjectRouteModeRouter, ActiveTarget: target,
+		ControlToken: "control-token", DataToken: "data-token",
+	}); err != nil {
+		t.Fatalf("EnsureProjectRoute: %v", err)
 	}
 }

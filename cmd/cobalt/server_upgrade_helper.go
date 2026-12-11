@@ -27,14 +27,16 @@ import (
 //  2. captures the running cobalt service's current image as the
 //     rollback target (Swarm tracks this natively too — we capture
 //     for logging clarity)
-//  3. runs `docker service update --image <new> cobalt_cobalt` —
+//  3. ensures the private cobalt-control overlay exists and the daemon
+//     service is attached to it with the stable `cobalt` alias
+//  4. runs `docker service update --image <new> cobalt_cobalt` —
 //     Swarm rolling-updates the replica
-//  4. probes the daemon's public HTTPS endpoint until it reports the
+//  5. probes the daemon's public HTTPS endpoint until it reports the
 //     target version, with a 90s deadline
-//  5. on probe-timeout: `docker service update --rollback cobalt_cobalt`
+//  6. on probe-timeout: `docker service update --rollback cobalt_cobalt`
 //     reverts the service spec atomically using Swarm's previous-
 //     spec tracking
-//  6. updates the upgrade row's terminal status in rqlite
+//  7. updates the upgrade row's terminal status in rqlite
 //
 // Hidden because operators never invoke this directly. End users use
 // `cobalt upgrade`, which POSTs to the daemon, which spawns this
@@ -93,7 +95,9 @@ type upgradeHelper struct {
 	publicHost    string
 	doPull        bool
 
-	logFile *os.File
+	logFile              *os.File
+	runDockerStreamingFn func(context.Context, ...string) error
+	runDockerCaptureFn   func(context.Context, ...string) (string, error)
 }
 
 func (h *upgradeHelper) run(ctx context.Context) error {
@@ -140,12 +144,22 @@ func (h *upgradeHelper) run(ctx context.Context) error {
 		h.rollbackImage = strings.TrimSpace(out)
 	}
 	h.logf("    rollback image: %s", h.rollbackImage)
+
+	// Step 3: bootstrap the control plane before replacing the daemon binary.
+	// This is intentionally a separate service update: the following image update
+	// then records the network-attached old daemon spec as its native rollback target.
+	h.logf("🔐 ensuring private cobalt-control network and daemon attachment")
+	if err := h.ensureStableRouterControlPlane(ctx); err != nil {
+		return h.fail(ctx, fmt.Errorf("bootstrap stable-router control plane: %w", err))
+	}
+	h.logf("✅ cobalt-control network and daemon alias are ready")
+
 	if h.rollbackImage == h.targetImage {
 		h.logf("⏭  rollback == target; this is a no-op upgrade")
 		return h.success(ctx)
 	}
 
-	// Step 3: docker service update. Swarm performs a rolling update
+	// Step 4: docker service update. Swarm performs a rolling update
 	// of the service's replicas (1 in our case) — old task drains,
 	// new task starts. The daemon API is briefly unavailable; the
 	// post-update probe handles that.
@@ -165,7 +179,7 @@ func (h *upgradeHelper) run(ctx context.Context) error {
 		return h.fail(ctx, fmt.Errorf("service update: %w", err))
 	}
 
-	// Step 4: probe the new daemon over public HTTPS. Use the public
+	// Step 5: probe the new daemon over public HTTPS. Use the public
 	// host because (a) the helper container isn't attached to the
 	// cobalt-main overlay, so it can't resolve `cobalt_cobalt` via
 	// Swarm DNS without extra plumbing, and (b) the public path is
@@ -190,6 +204,134 @@ func (h *upgradeHelper) run(ctx context.Context) error {
 	}
 
 	return h.success(ctx)
+}
+
+const (
+	stableRouterControlNetwork = "cobalt-control"
+	stableRouterDaemonAlias    = "cobalt"
+)
+
+type upgradeControlNetwork struct {
+	ID         string            `json:"Id"`
+	Name       string            `json:"Name"`
+	Driver     string            `json:"Driver"`
+	Scope      string            `json:"Scope"`
+	Attachable bool              `json:"Attachable"`
+	Options    map[string]string `json:"Options"`
+	Labels     map[string]string `json:"Labels"`
+}
+
+type upgradeServiceNetwork struct {
+	Target  string   `json:"Target"`
+	Aliases []string `json:"Aliases"`
+}
+
+func (h *upgradeHelper) ensureStableRouterControlPlane(ctx context.Context) error {
+	network, err := h.ensureStableRouterControlNetwork(ctx)
+	if err != nil {
+		return err
+	}
+	return h.ensureStableRouterDaemonAttachment(ctx, network)
+}
+
+func (h *upgradeHelper) ensureStableRouterControlNetwork(ctx context.Context) (upgradeControlNetwork, error) {
+	inspectArgs := []string{
+		"network", "inspect",
+		"--format", "{{json .}}",
+		stableRouterControlNetwork,
+	}
+	out, inspectErr := h.runDockerCapture(ctx, inspectArgs...)
+	if inspectErr != nil {
+		createArgs := []string{
+			"network", "create",
+			"--driver", "overlay",
+			"--attachable",
+			"--opt", "encrypted",
+			"--label", "cobalt.network=control",
+			stableRouterControlNetwork,
+		}
+		createErr := h.runDockerStreaming(ctx, createArgs...)
+		out, inspectErr = h.runDockerCapture(ctx, inspectArgs...)
+		if inspectErr != nil {
+			if createErr != nil {
+				return upgradeControlNetwork{}, fmt.Errorf("inspect network: %v; create network: %w", inspectErr, createErr)
+			}
+			return upgradeControlNetwork{}, fmt.Errorf("inspect network after create: %w", inspectErr)
+		}
+		// A failed create followed by a successful inspect means a concurrent
+		// helper won the create race. Validation below decides whether to use it.
+	}
+
+	var network upgradeControlNetwork
+	if err := json.Unmarshal([]byte(out), &network); err != nil {
+		return upgradeControlNetwork{}, fmt.Errorf("decode %s inspect: %w", stableRouterControlNetwork, err)
+	}
+	if err := validateUpgradeControlNetwork(network); err != nil {
+		return upgradeControlNetwork{}, err
+	}
+	return network, nil
+}
+
+func validateUpgradeControlNetwork(network upgradeControlNetwork) error {
+	if network.ID == "" ||
+		network.Name != stableRouterControlNetwork ||
+		network.Driver != "overlay" ||
+		network.Scope != "swarm" ||
+		!network.Attachable {
+		return fmt.Errorf("%s exists with incompatible topology", stableRouterControlNetwork)
+	}
+	if _, encrypted := network.Options["encrypted"]; !encrypted {
+		return fmt.Errorf("%s exists without overlay encryption", stableRouterControlNetwork)
+	}
+	if network.Labels["cobalt.network"] != "control" {
+		return fmt.Errorf("%s ownership label is missing", stableRouterControlNetwork)
+	}
+	return nil
+}
+
+func (h *upgradeHelper) ensureStableRouterDaemonAttachment(
+	ctx context.Context,
+	network upgradeControlNetwork,
+) error {
+	out, err := h.runDockerCapture(
+		ctx,
+		"service", "inspect", h.serviceName,
+		"--format", "{{json .Spec.TaskTemplate.Networks}}",
+	)
+	if err != nil {
+		return fmt.Errorf("inspect service %s networks: %w", h.serviceName, err)
+	}
+
+	var attachments []upgradeServiceNetwork
+	if err := json.Unmarshal([]byte(out), &attachments); err != nil {
+		return fmt.Errorf("decode service %s networks: %w", h.serviceName, err)
+	}
+	attached := false
+	for _, attachment := range attachments {
+		if attachment.Target != network.ID && attachment.Target != network.Name {
+			continue
+		}
+		attached = true
+		for _, alias := range attachment.Aliases {
+			if alias == stableRouterDaemonAlias {
+				return nil
+			}
+		}
+	}
+
+	args := []string{"service", "update"}
+	if attached {
+		args = append(args, "--network-rm", network.Name)
+	}
+	args = append(
+		args,
+		"--network-add", "name="+network.Name+",alias="+stableRouterDaemonAlias,
+		h.serviceName,
+	)
+	if err := h.runDockerStreaming(ctx, args...); err != nil {
+		return fmt.Errorf("attach service %s to %s: %w", h.serviceName, network.Name, err)
+	}
+	return nil
 }
 
 // swarmRollback reverts the service to its previous spec using
@@ -314,6 +456,9 @@ func (h *upgradeHelper) probeNewDaemon(ctx context.Context, url, wantVersion str
 // runDockerStreaming runs a docker subprocess and pipes stdout +
 // stderr line-by-line into the log file.
 func (h *upgradeHelper) runDockerStreaming(ctx context.Context, args ...string) error {
+	if h.runDockerStreamingFn != nil {
+		return h.runDockerStreamingFn(ctx, args...)
+	}
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdout = newPrefixWriter(h.logFile, "    ")
 	cmd.Stderr = newPrefixWriter(h.logFile, "    ")
@@ -322,6 +467,9 @@ func (h *upgradeHelper) runDockerStreaming(ctx context.Context, args ...string) 
 
 // runDockerCapture runs a docker subprocess and returns its stdout.
 func (h *upgradeHelper) runDockerCapture(ctx context.Context, args ...string) (string, error) {
+	if h.runDockerCaptureFn != nil {
+		return h.runDockerCaptureFn(ctx, args...)
+	}
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	out, err := cmd.Output()
 	if err != nil {

@@ -45,6 +45,14 @@ type CaddyReconcileStore interface {
 	ActiveDeploymentForProject(ctx context.Context, projectID int64) (*store.Deployment, error)
 }
 
+// CaddyRouteModeStore is an optional capability used to keep the legacy
+// generation reconciler away from projects owned by the stable router state
+// machine. Stores that predate project_routes can omit it and retain the
+// historical direct-Caddy behavior.
+type CaddyRouteModeStore interface {
+	GetProjectRoute(ctx context.Context, projectID int64) (*store.ProjectRoute, error)
+}
+
 // DataPlaneProber reports which deployment Caddy's *running* router actually
 // serves for a domain — ground truth the admin API cannot give, because the
 // compiled router can lag the config tree under reload pressure (the silent
@@ -143,6 +151,22 @@ func reconcileProject(
 	reaper ServiceReaper,
 	p store.Project,
 ) (bool, error) {
+	// A durable route row makes routing mode authoritative. Only direct mode
+	// may be reconciled to a generation service; router/deleting modes must
+	// never be PATCHed back from the stable router to the last deployment.
+	// No route row retains compatibility for projects not migrated yet.
+	if routeStore, ok := st.(CaddyRouteModeStore); ok {
+		route, err := routeStore.GetProjectRoute(ctx, p.ID)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			// Legacy project with no durable routing state.
+		case err != nil:
+			return false, fmt.Errorf("get project route mode: %w", err)
+		case route.Mode != store.ProjectRouteModeDirect:
+			return false, nil
+		}
+	}
+
 	// Stand down while a deploy is in flight. A deploy owns its project's
 	// Caddy state end-to-end (start services → swap upstream → verify →
 	// mark success). The reconciler's notion of "desired" is the LAST
@@ -444,5 +468,6 @@ func sameHostSet(a, b []string) bool {
 // *store.DB and *caddy.Client.
 var (
 	_ CaddyReconcileStore  = (*store.DB)(nil)
+	_ CaddyRouteModeStore  = (*store.DB)(nil)
 	_ CaddyReconcileTarget = (*caddy.Client)(nil)
 )

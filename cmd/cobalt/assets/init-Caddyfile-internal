@@ -11,6 +11,7 @@
   admin unix//cobalt/caddy-socket/caddy.sock {
     origins cobalt-caddy
   }
+  persist_config off
   # Name the :443 server "cobalt" so the daemon's caddy admin client
   # (which addresses /config/apps/http/servers/cobalt/...) finds it.
   servers :443 {

@@ -6,6 +6,8 @@
 #   cobalt  - Daemon: HTTP API, deploy orchestrator, background workers
 #
 # Usage:
+#   docker network create --driver overlay --attachable --opt encrypted \
+#     --label cobalt.network=control cobalt-control
 #   docker compose up -d
 #   docker compose ps
 #   docker compose logs -f cobalt
@@ -29,13 +31,14 @@
 #   443  - HTTPS (standalone TLS; omit caddy-ssl service below if behind a tunnel)
 #
 # Environment variables for cobalt:
+#   COBALT_IMAGE        - Daemon and dynamically-created router image
 #   COBALT_PUBLIC_HOST  - Daemon's public hostname (used in GitHub App manifest URLs)
 #   COBALT_DATA_DIR      - Override data directory (default /cobalt/data)
 #
 version: "3.9"
 
 x-cobalt-base: &cobalt-base
-  image: ghcr.io/heyblueteam/cobalt:${COBALT_VERSION:-latest}
+  image: ${COBALT_IMAGE:-ghcr.io/heyblueteam/cobalt:latest}
   depends_on:
     rqlite:
       condition: service_healthy
@@ -45,10 +48,18 @@ x-cobalt-base: &cobalt-base
     - /var/run/docker.sock:/var/run/docker.sock
   environment:
     COBALT_DATA_DIR: /cobalt/data
+  networks:
+    default:
+    cobalt-control:
+      aliases:
+        - cobalt
   restart: unless-stopped
   command: >
     server
     --addr 0.0.0.0:8080
+    --router-control-addr 0.0.0.0:8090
+    --router-control-url http://cobalt:8090
+    --router-image ${COBALT_IMAGE:-ghcr.io/heyblueteam/cobalt:latest}
     --rqlite-url http://rqlite:4001
     --data-dir /cobalt/data
     --caddy-socket /cobalt/caddy-socket/caddy.sock
@@ -102,6 +113,9 @@ services:
 networks:
   default:
     driver: bridge
+  cobalt-control:
+    external: true
+    name: cobalt-control
 
 volumes:
   cobalt-data:

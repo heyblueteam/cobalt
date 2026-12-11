@@ -31,6 +31,33 @@ func (c *Client) SetDomainsForProject(ctx context.Context, projectID int64, doma
 	return c.AddProjectRoute(ctx, projectID, domains)
 }
 
+// SetDomainsForStableRouter is the stable-routing counterpart to
+// SetDomainsForProject. Existing direct routes are migrated in place; new
+// routes are loaded with the stable handler from the start. Empty domains keep
+// the existing remove behavior.
+func (c *Client) SetDomainsForStableRouter(ctx context.Context, projectID int64, domains []string, dataToken string) error {
+	if len(domains) > 0 && dataToken == "" {
+		return fmt.Errorf("caddy: stable router data token must not be empty")
+	}
+	exists, err := c.ProjectRouteExists(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	if len(domains) == 0 {
+		if exists {
+			return c.RemoveProjectRoute(ctx, projectID)
+		}
+		return nil
+	}
+	if !exists {
+		return c.AddStableProjectRoute(ctx, projectID, domains, dataToken)
+	}
+	if err := c.UpdateProjectDomains(ctx, projectID, domains); err != nil {
+		return err
+	}
+	return c.EnsureStableRouterHandler(ctx, projectID, dataToken)
+}
+
 // AddProjectRoute creates the project's top-level route, with the supplied
 // domain matchers and the placeholder upstream. The deploy flow later calls
 // ServeService to swap in the real container.
@@ -42,6 +69,30 @@ func (c *Client) SetDomainsForProject(ctx context.Context, projectID int64, doma
 // The atomic /load path drops any existing route carrying this project's
 // @id before inserting the new one, so the call is idempotent.
 func (c *Client) AddProjectRoute(ctx context.Context, projectID int64, domains []string) error {
+	handler := map[string]any{
+		"@id":     ProjectHandlerID(projectID),
+		"handler": "reverse_proxy",
+		"upstreams": []any{
+			map[string]any{"dial": c.PlaceholderUpstream},
+		},
+	}
+	return c.addProjectRoute(ctx, projectID, domains, handler)
+}
+
+// AddStableProjectRoute atomically installs a new project route whose handler
+// already targets the permanent router. This avoids ever publishing a
+// generation-scoped upstream for router-mode projects.
+func (c *Client) AddStableProjectRoute(ctx context.Context, projectID int64, domains []string, dataToken string) error {
+	if dataToken == "" {
+		return fmt.Errorf("caddy: stable router data token must not be empty")
+	}
+	if err := c.addProjectRoute(ctx, projectID, domains, stableRouterHandlerBody(projectID, dataToken)); err != nil {
+		return redactErrorSecrets(err, dataToken)
+	}
+	return c.VerifyStableRouterHandler(ctx, projectID, dataToken)
+}
+
+func (c *Client) addProjectRoute(ctx context.Context, projectID int64, domains []string, handler map[string]any) error {
 	body := map[string]any{
 		"@id": ProjectRouteID(projectID),
 		"handle": []any{
@@ -57,13 +108,7 @@ func (c *Client) AddProjectRoute(ctx context.Context, projectID int64, domains [
 									"zstd": map[string]any{},
 								},
 							},
-							map[string]any{
-								"@id":     ProjectHandlerID(projectID),
-								"handler": "reverse_proxy",
-								"upstreams": []any{
-									map[string]any{"dial": c.PlaceholderUpstream},
-								},
-							},
+							handler,
 						},
 					},
 				},

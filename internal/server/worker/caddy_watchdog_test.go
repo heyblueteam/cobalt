@@ -40,6 +40,11 @@ func TestCaddyWatchdog_RestartsAfterThreshold(t *testing.T) {
 	ctx := context.Background()
 	r := &fakeRestarter{}
 	w := NewCaddyWatchdog(&fakePinger{err: errors.New("admin unreachable")}, r, "", quietLogger())
+	restored := 0
+	w.SetAfterRestart(func(context.Context) error {
+		restored++
+		return nil
+	})
 
 	w.Tick(ctx)
 	w.Tick(ctx)
@@ -52,6 +57,9 @@ func TestCaddyWatchdog_RestartsAfterThreshold(t *testing.T) {
 	}
 	if len(r.names) != 1 || r.names[0] != DefaultCaddyServiceName {
 		t.Errorf("restarted service: %v, want [%s]", r.names, DefaultCaddyServiceName)
+	}
+	if restored != 1 {
+		t.Errorf("immediate route restorations: %d, want 1", restored)
 	}
 	// The success path resets the failure count, so the very next failing
 	// tick must NOT immediately restart again.

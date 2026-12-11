@@ -28,6 +28,16 @@ var initCaddyfileAutoHTTPS string
 //go:embed assets/init-Caddyfile-internal
 var initCaddyfileInternal string
 
+const ensureCobaltControlNetworkCommand = "if docker network inspect cobalt-control >/dev/null 2>&1; then " +
+	"test \"$(docker network inspect --format '{{.Driver}}' cobalt-control)\" = overlay && " +
+	"test \"$(docker network inspect --format '{{.Scope}}' cobalt-control)\" = swarm && " +
+	"test \"$(docker network inspect --format '{{.Attachable}}' cobalt-control)\" = true && " +
+	"docker network inspect --format '{{json .Options}}' cobalt-control | grep -q '\"encrypted\"' && " +
+	"test \"$(docker network inspect --format '{{index .Labels \"cobalt.network\"}}' cobalt-control)\" = control && " +
+	"echo present || { echo 'cobalt-control exists with incompatible topology' >&2; exit 1; }; " +
+	"else docker network create --driver overlay --attachable --opt encrypted " +
+	"--label cobalt.network=control cobalt-control >/dev/null && echo created; fi"
+
 // caddyfileFor picks the Caddyfile shape that matches the public host:
 // auto-HTTPS via Let's Encrypt for a real domain, tls-internal (self-signed)
 // for an IP / localhost or when the operator explicitly opts into insecure
@@ -243,12 +253,32 @@ Examples:
 			step = output.StartStep(output.IconNetwork, "Ensuring cobalt-main overlay network")
 			netCheck := conn.Run(ctx,
 				"docker network inspect cobalt-main >/dev/null 2>&1 && echo present || "+
-					"docker network create --driver overlay --attachable cobalt-main")
+					"docker network create --driver overlay --attachable --opt encrypted --label cobalt.network=main cobalt-main")
 			if netCheck.Err != nil {
 				step.Fail(netCheck.Err.Error())
 				return fmt.Errorf("ensure cobalt-main network: %w", netCheck.Err)
 			}
 			step.OK()
+
+			// cobalt-control carries only daemon↔router desired state and
+			// observations. It is external so dynamically-created Swarm router
+			// services can join it, encrypted because it carries private control
+			// traffic, and attachable so the compose-managed daemon can join.
+			step = output.StartStep(output.IconNetwork, "Ensuring cobalt-control overlay network")
+			controlNetworkCheck := conn.Run(ctx, ensureCobaltControlNetworkCommand)
+			if controlNetworkCheck.Err != nil {
+				step.Fail(controlNetworkCheck.Err.Error())
+				return fmt.Errorf("ensure cobalt-control network: %w", controlNetworkCheck.Err)
+			}
+			if controlNetworkCheck.ExitCode != 0 {
+				step.Fail(strings.TrimSpace(controlNetworkCheck.Stderr))
+				return fmt.Errorf("ensure cobalt-control network failed (exit %d): %s", controlNetworkCheck.ExitCode, strings.TrimSpace(controlNetworkCheck.Stderr))
+			}
+			if strings.Contains(controlNetworkCheck.Stdout, "present") {
+				step.Skip("Encrypted control network already present")
+			} else {
+				step.OK()
+			}
 
 			// 🔑 cobalt_encryption_key is a Docker Swarm secret holding the
 			// AES-256 key the daemon uses to encrypt env values at rest.

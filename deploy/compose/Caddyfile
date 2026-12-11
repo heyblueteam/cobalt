@@ -1,5 +1,6 @@
 {
   admin unix//cobalt/caddy-socket/caddy.sock
+  persist_config off
 }
 
 :80 {

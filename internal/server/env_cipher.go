@@ -16,7 +16,7 @@ import (
 //
 // Refuse-to-start semantics:
 //
-//   - If the key path is missing AND env_vars has at least one row,
+//   - If the key path is missing AND an encrypted-at-rest table has rows,
 //     the daemon exits with a clear message — silently falling back
 //     to plaintext on a previously-encrypted DB would let a stolen
 //     backup mix freshly-decryptable rows with the stored ones.
@@ -30,13 +30,13 @@ func configureEnvCipher(ctx context.Context, db *store.DB, keyPath string, log *
 	}
 	keyBytes, err := encryption.ReadKeyFromSecret(keyPath)
 	if errors.Is(err, encryption.ErrKeyMissing) {
-		hasRows, herr := envVarsHasAnyRow(ctx, db)
+		hasRows, herr := encryptedDataHasAnyRow(ctx, db)
 		if herr != nil {
-			return fmt.Errorf("env cipher: probe env_vars: %w", herr)
+			return fmt.Errorf("env cipher: probe encrypted data: %w", herr)
 		}
 		if hasRows {
 			return fmt.Errorf(
-				"%s missing but env_vars has rows; restore the key file or "+
+				"%s missing but encrypted-at-rest tables have rows; restore the key file or "+
 					"run `cobalt admin reset-encryption` to drop encrypted rows",
 				keyPath,
 			)
@@ -72,13 +72,20 @@ func configureEnvCipher(ctx context.Context, db *store.DB, keyPath string, log *
 	if appsMigrated > 0 {
 		log.Info("env cipher: migrated github_apps rows", "count", appsMigrated)
 	}
+	routesMigrated, err := db.MigrateProjectRouteSecretsToEncrypted(ctx)
+	if err != nil {
+		return fmt.Errorf("env cipher: migrate project route secrets: %w", err)
+	}
+	if routesMigrated > 0 {
+		log.Info("env cipher: migrated project route secret rows", "count", routesMigrated)
+	}
 	return nil
 }
 
-// envVarsHasAnyRow returns true if the env_vars table has at least one
-// row. Used to decide whether a missing key file is fatal.
-func envVarsHasAnyRow(ctx context.Context, db *store.DB) (bool, error) {
-	resp, err := db.QuerySingle(ctx, `SELECT 1 FROM env_vars LIMIT 1`)
+// encryptedDataHasAnyRow decides whether a missing key file is safe. Router
+// credentials need the same refusal semantics as project environment values.
+func encryptedDataHasAnyRow(ctx context.Context, db *store.DB) (bool, error) {
+	resp, err := db.QuerySingle(ctx, `SELECT EXISTS(SELECT 1 FROM env_vars) OR EXISTS(SELECT 1 FROM project_routes)`)
 	if err != nil {
 		return false, err
 	}
@@ -89,5 +96,20 @@ func envVarsHasAnyRow(ctx context.Context, db *store.DB) (bool, error) {
 	if len(results) == 0 {
 		return false, nil
 	}
-	return len(results[0].Values) > 0, nil
+	return len(results[0].Values) > 0 && toBool(results[0].Values[0][0]), nil
+}
+
+func toBool(value any) bool {
+	switch typed := value.(type) {
+	case bool:
+		return typed
+	case float64:
+		return typed != 0
+	case int64:
+		return typed != 0
+	case string:
+		return typed == "1" || typed == "true"
+	default:
+		return false
+	}
 }

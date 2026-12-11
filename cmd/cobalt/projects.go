@@ -24,6 +24,8 @@ func newProjectsCmd() *cobra.Command {
 		newProjectsRemoveCmd(),
 		newProjectsRenameCmd(),
 		newProjectsUpdateCmd(),
+		newProjectsRouteCmd(),
+		newProjectsMigrateRoutingCmd(),
 	)
 
 	return cmd

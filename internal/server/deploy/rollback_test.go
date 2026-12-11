@@ -219,10 +219,10 @@ func TestRollbackRun_TargetMissingCobaltfileErrors(t *testing.T) {
 // Orchestrator.Run with a RollbackOf-set deployment. The orchestrator
 // must skip prepare + build (which is enforced by leaving fakePrep/
 // fakeBuild defaulted — if they ran they'd fire) and proceed straight to
-// cutover, swapping Caddy to the target deployment's services.
+// cutover, routing to the newly reconstructed generation.
 func TestRollbackRun_HappyPath(t *testing.T) {
 	t.Parallel()
-	o, fdocker, fcaddy, db, project := setupOrchestrator(t)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
 	ctx := context.Background()
 
 	// Seed: target deployment #1 succeeded earlier and recorded its
@@ -268,15 +268,15 @@ func TestRollbackRun_HappyPath(t *testing.T) {
 		t.Fatalf("Run rollback: %v", err)
 	}
 
-	// Caddy was swapped — the rollback starts NEW services under its own
+	// Routing received the reconstructed target. The rollback starts NEW services under its own
 	// deployment number (2) but reusing the target's cached image. The
 	// container name reflects the new row, not the target.
-	fcaddy.mu.Lock()
-	got := fcaddy.upstreams[project.ID]
-	fcaddy.mu.Unlock()
-	wantUpstream := "api-2-web:3000"
-	if got != wantUpstream {
-		t.Errorf("Caddy upstream after rollback: got %q, want %q", got, wantUpstream)
+	requests := routes.requests()
+	if len(requests) != 1 {
+		t.Fatalf("routing cutover calls = %d, want 1", len(requests))
+	}
+	if got := requests[0].Target; got.Host != "api-2-web" || got.DeploymentID != dep.ID || got.DeploymentNumber != 2 {
+		t.Errorf("rollback routing target = %+v", got)
 	}
 	// Image must have been probed (not rebuilt).
 	if !fdocker.hasCall("image ls") {
@@ -333,7 +333,7 @@ func TestRollbackRun_ImageMissingReturnsSentinel(t *testing.T) {
 // when no images exist — there is nothing to probe.
 func TestRollbackRun_CronOnlyTargetSkipsImageProbe(t *testing.T) {
 	t.Parallel()
-	o, fdocker, fcaddy, db, project := setupOrchestrator(t)
+	o, fdocker, routes, db, project := setupOrchestrator(t)
 	ctx := context.Background()
 
 	targetID, _ := db.CreateDeployment(ctx, store.Deployment{
@@ -366,10 +366,8 @@ func TestRollbackRun_CronOnlyTargetSkipsImageProbe(t *testing.T) {
 	if err := o.Run(ctx, *dep); err != nil {
 		t.Fatalf("cron-only rollback: %v", err)
 	}
-	// No web ⇒ Caddy left untouched.
-	fcaddy.mu.Lock()
-	defer fcaddy.mu.Unlock()
-	if len(fcaddy.upstreams) != 0 {
-		t.Errorf("Caddy touched on cron-only rollback: %v", fcaddy.upstreams)
+	requests := routes.requests()
+	if len(requests) != 1 || requests[0].Target.Kind != "none" {
+		t.Errorf("cron-only rollback routing requests = %+v", requests)
 	}
 }

@@ -31,7 +31,7 @@ var ErrRollbackNoPrior = errors.New("rollback: no prior successful deployment to
 // deployment's cached image. Called from Orchestrator.Run when the new
 // row's RollbackOf is set. Assumes the target's resolved_cobaltfile
 // has already been copied onto the new row by the API handler — that
-// way the cutover writes Caddy/swarm against the new row's number but
+// way the cutover writes routing/swarm state against the new row's number but
 // uses the historical service shape.
 func (o *Orchestrator) rollbackRun(
 	ctx context.Context,
@@ -73,7 +73,7 @@ func (o *Orchestrator) rollbackRun(
 		}
 	}
 
-	return o.cutover(ctx, log, project, dep, built, cf, envVars, out)
+	return o.cutover(ctx, log, project, dep, built, cf, "", envVars, out)
 }
 
 // reconstructBuiltServicesFromTarget rebuilds the []BuiltService list

@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,9 +25,16 @@ import (
 	"github.com/heyblueteam/cobalt/internal/server/docker"
 	"github.com/heyblueteam/cobalt/internal/server/github"
 	"github.com/heyblueteam/cobalt/internal/server/middleware"
+	"github.com/heyblueteam/cobalt/internal/server/routercontrol"
+	"github.com/heyblueteam/cobalt/internal/server/routing"
 	"github.com/heyblueteam/cobalt/internal/server/store"
 	"github.com/heyblueteam/cobalt/internal/server/worker"
 	"github.com/heyblueteam/cobalt/pkg/cobaltapi"
+)
+
+const (
+	DefaultRouterControlAddr = ":8090"
+	DefaultRouterControlURL  = "http://cobalt:8090"
 )
 
 // Config is the daemon's runtime configuration. It comes entirely from CLI
@@ -33,6 +42,19 @@ import (
 type Config struct {
 	// Addr is the HTTP listen address (e.g., ":80").
 	Addr string
+
+	// RouterControlAddr is the private HTTP listen address used only by
+	// per-project routers. Empty defaults to DefaultRouterControlAddr.
+	RouterControlAddr string
+
+	// RouterControlURL is the private origin passed to router tasks. Empty
+	// defaults to DefaultRouterControlURL.
+	RouterControlURL string
+
+	// RouterImage is the image used for dynamically-created router services.
+	// It must be resolved before Run; the CLI accepts an explicit value or
+	// derives it from the running daemon Swarm service.
+	RouterImage string
 
 	// RqliteURL is the URL of the rqlite node (e.g., "http://localhost:4001").
 	// Cobalt connects to this URL for persistence. When using the sidecar
@@ -82,12 +104,19 @@ type Config struct {
 // server) and blocks until ctx is canceled. Returns the first non-nil
 // error from startup or shutdown.
 //
-// The wiring order is: open store → recover any in-flight deploys from
-// the previous daemon process → start dispatcher → start scheduler →
-// start HTTP. Shutdown reverses.
+// The wiring order is: open store → start private router control → recover any
+// in-flight deploys → reconcile stable routers → start public HTTP → start the
+// dispatcher and scheduler. Shutdown stops public HTTP before private router
+// control, then tears down workers and storage.
 func Run(ctx context.Context, cfg Config) error {
+	var err error
+	cfg, err = normalizeConfig(cfg)
+	if err != nil {
+		return err
+	}
+
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	log.Info("cobalt starting", "addr", cfg.Addr, "rqlite_url", cfg.RqliteURL)
+	log.Info("cobalt starting", "addr", cfg.Addr, "router_control_addr", cfg.RouterControlAddr, "rqlite_url", cfg.RqliteURL)
 
 	// Start rqlited sidecar if no external URL is provided
 	var sidecarStop func()
@@ -115,6 +144,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	defer db.Close()
 
 	if err := db.InitSchema(ctx); err != nil {
 		return err
@@ -144,15 +174,52 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("bootstrap key: %w", err)
 	}
 
-	if err := deploy.RecoverOnBoot(ctx, db, log); err != nil {
-		log.Error("recover-on-boot failed", "error", err)
-		// Non-fatal: we couldn't reconcile in-flight rows from a previous
-		// crashed daemon, but new deploys should still work.
-	}
-
 	dockerCli := docker.New()
 	caddyCli := newCaddyClient(cfg)
 	githubCli := github.NewClient(nil)
+	routingMgr, err := routing.NewManager(routing.Config{
+		DB:               db,
+		Docker:           dockerCli,
+		Caddy:            caddyCli,
+		Prober:           deploy.PublicDataPlaneProber{Prober: dockerCli},
+		RouterImage:      cfg.RouterImage,
+		RouterControlURL: cfg.RouterControlURL,
+		Log:              log,
+	})
+	if err != nil {
+		return fmt.Errorf("configure routing manager: %w", err)
+	}
+	routerControlSrv := &http.Server{
+		Addr:              cfg.RouterControlAddr,
+		Handler:           newRouterControlMux(db),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
+	}
+	routerControlRun, err := startRouterControlAndRestore(
+		ctx,
+		routerControlSrv,
+		cfg.RouterControlAddr,
+		func(ctx context.Context, _ net.Addr) error {
+			return deploy.RecoverOnBoot(ctx, db, routingMgr, log)
+		},
+		func(ctx context.Context, _ net.Addr) error {
+			if err := routingMgr.ReconcileAll(ctx); err != nil {
+				// Reconciliation is project-scoped and resumable. Keep the API and
+				// router control plane available so healthy projects remain
+				// operable and the scheduled pass can repair transient drift.
+				log.Error("routing: startup reconciliation incomplete", "error", err)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	// Covers startup failures after recovery. waitHTTPServers performs the
+	// ordered normal shutdown; a second Shutdown call is harmless.
+	defer func() { _ = shutdownRunningHTTPServer(routerControlRun) }()
 
 	// Bootstrap the buildx builder we use for every deploy. Failure here
 	// is non-fatal: the daemon can still serve API traffic without it,
@@ -176,21 +243,18 @@ func Run(ctx context.Context, cfg Config) error {
 		Caddy:           caddyCli,
 		Preparer:        preparer,
 		Builder:         builder,
+		RouterImage:     cfg.RouterImage,
 		DataDir:         cfg.DataDir,
 		Log:             log,
 		CronManager:     cronMgr,
 		DataPlaneProber: dockerCli,
+		Routing:         routingMgr,
 	}
 
 	queue := deploy.NewQueue(db)
 	dispatcher := deploy.NewDispatcher(db, orchestrator, log, deploy.DispatcherOpts{})
-	dispatcher.Start(ctx)
-	defer dispatcher.Stop()
 
-	registerScheduledJobs(sched, log, db, dockerCli, caddyCli, cfg.DataDir, cfg.ImageRetention)
-	sched.Start(ctx)
-	defer sched.Stop()
-	cronMgr.ReconcileAll(ctx, db, db)
+	registerScheduledJobs(sched, log, db, dockerCli, caddyCli, routingMgr, cfg.DataDir, cfg.ImageRetention)
 
 	apiMux := http.NewServeMux()
 	apiHandler := api.NewHandler(api.HandlerOpts{
@@ -205,6 +269,7 @@ func Run(ctx context.Context, cfg Config) error {
 		PublicHost:  cfg.PublicHost,
 		Version:     cfg.Version,
 		CronManager: cronManagerAdapter{cronMgr},
+		Routing:     routingMgr,
 	})
 	apiHandler.Register(apiMux)
 
@@ -226,24 +291,127 @@ func Run(ctx context.Context, cfg Config) error {
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	publicRun, err := startHTTPServer(srv, cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("start public HTTP listener: %w", err)
+	}
+	defer func() { _ = shutdownRunningHTTPServer(publicRun) }()
 
+	dispatcher.Start(ctx)
+	defer dispatcher.Stop()
+	sched.Start(ctx)
+	defer sched.Stop()
+	cronMgr.ReconcileAll(ctx, db, db)
+
+	err = waitHTTPServers(ctx, publicRun, routerControlRun)
+	if ctx.Err() != nil {
+		log.Info("cobalt shutting down")
+	}
+	return err
+}
+
+func normalizeConfig(cfg Config) (Config, error) {
+	if cfg.RouterControlAddr == "" {
+		cfg.RouterControlAddr = DefaultRouterControlAddr
+	}
+	if cfg.RouterControlURL == "" {
+		cfg.RouterControlURL = DefaultRouterControlURL
+	}
+	cfg.RouterImage = strings.TrimSpace(cfg.RouterImage)
+	if cfg.RouterImage == "" {
+		return Config{}, errors.New("router image is required; set --router-image to the daemon image reference")
+	}
+	return cfg, nil
+}
+
+func newRouterControlMux(routeStore routercontrol.RouteStore) *http.ServeMux {
+	mux := http.NewServeMux()
+	routercontrol.New(routeStore, routercontrol.Options{}).Register(mux)
+	return mux
+}
+
+type managedHTTPServer interface {
+	Serve(net.Listener) error
+	Shutdown(context.Context) error
+}
+
+type runningHTTPServer struct {
+	server   managedHTTPServer
+	listener net.Listener
+	err      <-chan error
+	addr     net.Addr
+}
+
+func startHTTPServer(server managedHTTPServer, addr string) (runningHTTPServer, error) {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return runningHTTPServer{}, err
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		err := server.Serve(listener)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
 		}
-		close(errCh)
+		errCh <- err
 	}()
+	return runningHTTPServer{server: server, listener: listener, err: errCh, addr: listener.Addr()}, nil
+}
 
+// startRouterControlAndRestore binds private router control before any
+// recovery wait or reconciliation can publish a stable Caddy route. On any
+// failure it withdraws the private listener and returns before public HTTP or
+// the dispatcher can start.
+func startRouterControlAndRestore(
+	ctx context.Context,
+	server managedHTTPServer,
+	addr string,
+	recover func(context.Context, net.Addr) error,
+	reconcile func(context.Context, net.Addr) error,
+) (runningHTTPServer, error) {
+	running, err := startHTTPServer(server, addr)
+	if err != nil {
+		return runningHTTPServer{}, fmt.Errorf("start router-control listener: %w", err)
+	}
+	if err := recover(ctx, running.addr); err != nil {
+		shutdownErr := shutdownRunningHTTPServer(running)
+		return runningHTTPServer{}, errors.Join(fmt.Errorf("recover routing state: %w", err), shutdownErr)
+	}
+	if err := reconcile(ctx, running.addr); err != nil {
+		shutdownErr := shutdownRunningHTTPServer(running)
+		return runningHTTPServer{}, errors.Join(fmt.Errorf("reconcile routing state: %w", err), shutdownErr)
+	}
+	return running, nil
+}
+
+// waitHTTPServers keeps both listeners alive. Shutdown is intentionally
+// serial: public HTTP fully stops before router control is withdrawn.
+func waitHTTPServers(ctx context.Context, public, routerControl runningHTTPServer) error {
+	var serveErr error
 	select {
 	case <-ctx.Done():
-		log.Info("cobalt shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
-	case err := <-errCh:
-		return err
+	case serveErr = <-public.err:
+	case serveErr = <-routerControl.err:
 	}
+
+	publicErr := shutdownRunningHTTPServer(public)
+	routerControlErr := shutdownRunningHTTPServer(routerControl)
+	return errors.Join(serveErr, publicErr, routerControlErr)
+}
+
+func shutdownHTTPServer(server managedHTTPServer) error {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return server.Shutdown(shutdownCtx)
+}
+
+func shutdownRunningHTTPServer(running runningHTTPServer) error {
+	shutdownErr := shutdownHTTPServer(running.server)
+	closeErr := running.listener.Close()
+	if errors.Is(closeErr, net.ErrClosed) {
+		closeErr = nil
+	}
+	return errors.Join(shutdownErr, closeErr)
 }
 
 // newCaddyClient constructs the production Caddy admin client, defaulting
@@ -273,6 +441,10 @@ func registerScheduledJobs(
 	db *store.DB,
 	dockerCli *docker.Client,
 	caddyCli *caddy.Client,
+	routingMgr interface {
+		ReconcileAll(context.Context) error
+		CleanupDrains(context.Context, int64) error
+	},
 	dataDir string,
 	imageRetention int,
 ) {
@@ -306,13 +478,50 @@ func registerScheduledJobs(
 			log.Warn("caddy reconcile corrected drift", "corrections", corrections)
 		}
 	})
+	_ = sched.Schedule("router-reconcile", "@every 30s", nonOverlappingJob(log, "router-reconcile", func(ctx context.Context) {
+		if err := routingMgr.ReconcileAll(ctx); err != nil {
+			log.Warn("router reconcile failed", "error", err)
+		}
+	}))
+	_ = sched.Schedule("router-drain-cleanup", "@every 30s", nonOverlappingJob(log, "router-drain-cleanup", func(ctx context.Context) {
+		routes, err := db.ListProjectRoutes(ctx)
+		if err != nil {
+			log.Warn("router drain cleanup: list routes failed", "error", err)
+			return
+		}
+		for _, route := range routes {
+			if route.Mode != store.ProjectRouteModeRouter {
+				continue
+			}
+			if err := routingMgr.CleanupDrains(ctx, route.ProjectID); err != nil {
+				log.Warn("router drain cleanup failed", "project_id", route.ProjectID, "error", err)
+			}
+		}
+	}))
 	caddyWatchdog := worker.NewCaddyWatchdog(caddyCli, dockerCli, worker.DefaultCaddyServiceName, log)
+	caddyWatchdog.SetAfterRestart(func(ctx context.Context) error {
+		_, directErr := worker.ReconcileCaddyState(ctx, log, db, caddyCli, dataPlaneProber, dockerCli)
+		routerErr := routingMgr.ReconcileAll(ctx)
+		return errors.Join(directErr, routerErr)
+	})
 	_ = sched.Schedule("caddy-watchdog", "@every 30s", caddyWatchdog.Tick)
 	_ = sched.Schedule("deploy-log-rotation", "@daily", func(ctx context.Context) {
 		if _, _, err := worker.RotateDeployLogs(ctx, log, dataDir, 0, 0, time.Now()); err != nil {
 			log.Warn("deploy log rotation failed", "error", err)
 		}
 	})
+}
+
+func nonOverlappingJob(log *slog.Logger, name string, job worker.Job) worker.Job {
+	var running atomic.Bool
+	return func(ctx context.Context) {
+		if !running.CompareAndSwap(false, true) {
+			log.Warn("scheduler: skipping overlapping job", "name", name)
+			return
+		}
+		defer running.Store(false)
+		job(ctx)
+	}
 }
 
 // looksLikeLocalURL returns true if the URL looks like a local sidecar URL

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -38,7 +39,13 @@ func (f *volumesFakeDocker) RunWithEnv(_ context.Context, _ map[string]string, a
 	f.mu.Lock()
 	f.calls = append(f.calls, joined)
 	cb := f.onRun
-	canned := f.stdout[firstWords(joined, 2)]
+	var canned, matched string
+	for prefix, output := range f.stdout {
+		if strings.HasPrefix(joined, prefix) && len(prefix) > len(matched) {
+			matched = prefix
+			canned = output
+		}
+	}
 	f.mu.Unlock()
 
 	if len(args) > 0 && args[0] == "run" && cb != nil {
@@ -51,14 +58,6 @@ func (f *volumesFakeDocker) RunWithEnv(_ context.Context, _ map[string]string, a
 		_, _ = io.Copy(io.Discard, stdin)
 	}
 	return nil
-}
-
-func firstWords(s string, n int) string {
-	parts := strings.SplitN(s, " ", n+1)
-	if len(parts) > n {
-		parts = parts[:n]
-	}
-	return strings.Join(parts, " ")
 }
 
 func newVolumesEnv(t *testing.T) (*testEnv, *volumesFakeDocker) {
@@ -88,8 +87,15 @@ func TestVolumes_List(t *testing.T) {
 		Name: "api", GithubRepo: "h/api", Branch: "main",
 	})
 
-	// Stub the `docker volume ls --filter label=cobalt.project.id=PID` call.
-	fdocker.stdout["volume ls"] = docker.VolumeName(pid, "data") + "\n" + docker.VolumeName(pid, "uploads") + "\n"
+	fdocker.stdout["volume ls"] = strings.Join([]string{
+		docker.VolumeName(pid, "data"),
+		docker.RouterStateVolumeName(pid),
+		docker.RouterStaticVolumeName(pid),
+		docker.VolumeName(pid, "router-state-backup"),
+		"",
+	}, "\n")
+	fdocker.stdout["volume inspect --format {{json .}} "+docker.RouterStateVolumeName(pid)] = `{"Labels":{"cobalt.project.id":"` + fmt.Sprint(pid) + `","cobalt.router.resource":"state-volume"}}`
+	fdocker.stdout["volume inspect --format {{json .}} "+docker.RouterStaticVolumeName(pid)] = `{"Labels":{"cobalt.project.id":"` + fmt.Sprint(pid) + `","cobalt.router.resource":"static-volume"}}`
 
 	resp := e.do(http.MethodGet, "/api/projects/api/volumes", nil)
 	mustStatus(t, resp, http.StatusOK)
@@ -98,12 +104,52 @@ func TestVolumes_List(t *testing.T) {
 		t.Fatalf("len: %d", len(got))
 	}
 	wantShort := map[string]string{
-		"data":    docker.VolumeName(pid, "data"),
-		"uploads": docker.VolumeName(pid, "uploads"),
+		"data":                docker.VolumeName(pid, "data"),
+		"router-state-backup": docker.VolumeName(pid, "router-state-backup"),
 	}
 	for _, v := range got {
 		if wantShort[v.Name] != v.FullName {
 			t.Errorf("volume %+v not in expected map", v)
+		}
+	}
+}
+
+func TestVolumes_ExportImportRejectRouterVolumes(t *testing.T) {
+	t.Parallel()
+
+	for _, volume := range []struct {
+		short    string
+		resource string
+	}{
+		{"router-state", "state-volume"},
+		{"router-static", "static-volume"},
+	} {
+		volume := volume
+		for _, operation := range []string{"export", "import"} {
+			operation := operation
+			t.Run(volume.short+"/"+operation, func(t *testing.T) {
+				t.Parallel()
+				e, fdocker := newVolumesEnv(t)
+				pid, _ := e.db.CreateProject(context.Background(), store.Project{
+					Name: "api", GithubRepo: "h/api", Branch: "main",
+				})
+				full := docker.VolumeName(pid, volume.short)
+				fdocker.stdout["volume inspect"] = `{"Name":"` + full + `","Labels":{"cobalt.project.id":"` + fmt.Sprint(pid) + `","cobalt.router.resource":"` + volume.resource + `"}}`
+
+				tarRan := false
+				fdocker.onRun = func(_ io.Reader, _ io.Writer) error {
+					tarRan = true
+					return nil
+				}
+				resp := e.do(http.MethodPost, "/api/projects/api/volumes/"+volume.short+"/"+operation, strings.NewReader("tar"))
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusNotFound {
+					t.Errorf("status: got %d, want 404", resp.StatusCode)
+				}
+				if tarRan {
+					t.Error("docker tar ran for an internal router volume")
+				}
+			})
 		}
 	}
 }

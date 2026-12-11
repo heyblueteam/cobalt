@@ -431,10 +431,46 @@ func TestRestartService_ForcesStopFirst(t *testing.T) {
 	}
 }
 
+func TestInspectServiceParsesStableIdentityAndSecrets(t *testing.T) {
+	t.Parallel()
+	r := newFakeRunner()
+	r.answerStdout("service inspect", `{"ID":"svc-id","Spec":{"Name":"cobalt-router-7","Labels":{"cobalt.project.id":"7"},"TaskTemplate":{"ContainerSpec":{"Image":"ghcr.io/heyblueteam/cobalt:v2@sha256:abc","Command":["/usr/local/bin/cobalt"],"Args":["router"],"User":"65532:65532","ReadOnly":true,"Secrets":[{"SecretName":"cobalt-router-7-data-v2","File":{"Name":"router-data-token"}}]}}},"Endpoint":{"VirtualIPs":[{"Addr":"10.0.4.9/24"}]}}`)
+	c := NewWithRunner(r)
+
+	got, exists, err := c.InspectService(context.Background(), "cobalt-router-7")
+	if err != nil || !exists {
+		t.Fatalf("InspectService: exists=%v err=%v", exists, err)
+	}
+	if got.ID != "svc-id" || got.Name != "cobalt-router-7" || got.User != "65532:65532" || !got.ReadOnly {
+		t.Errorf("details: %+v", got)
+	}
+	if len(got.VirtualIPs) != 1 || got.VirtualIPs[0] != "10.0.4.9/24" {
+		t.Errorf("VIPs: %v", got.VirtualIPs)
+	}
+	if len(got.Secrets) != 1 || got.Secrets[0].Target != "router-data-token" {
+		t.Errorf("secrets: %+v", got.Secrets)
+	}
+}
+
+func TestUpdateServiceUsesInPlaceSwarmUpdate(t *testing.T) {
+	t.Parallel()
+	r := newFakeRunner()
+	c := NewWithRunner(r)
+	if err := c.UpdateService(context.Background(), "cobalt-router-7", "--image", "image:v2", "--update-order", "start-first"); err != nil {
+		t.Fatalf("UpdateService: %v", err)
+	}
+	want := []string{"service", "update", "--detach=true", "--image", "image:v2", "--update-order", "start-first", "cobalt-router-7"}
+	if !equalStrings(r.lastCall().Args, want) {
+		t.Fatalf("args=%v, want %v", r.lastCall().Args, want)
+	}
+}
+
 func TestListServicesForProject_Parses(t *testing.T) {
 	t.Parallel()
 	r := newFakeRunner()
 	r.answerStdout("service ls", "api-7-web\t2/2\napi-7-worker\t1/1\n")
+	r.answerStdout("service inspect --format {{json .}} api-7-web", `{"Spec":{"Name":"api-7-web","Labels":{"cobalt.project.id":"7","cobalt.deployment.number":"7","cobalt.service.name":"web"}}}`)
+	r.answerStdout("service inspect --format {{json .}} api-7-worker", `{"Spec":{"Name":"api-7-worker","Labels":{"cobalt.project.id":"7","cobalt.deployment.number":"7","cobalt.service.name":"worker"}}}`)
 	c := NewWithRunner(r)
 
 	got, err := c.ListServicesForProject(context.Background(), 7)
@@ -444,16 +480,19 @@ func TestListServicesForProject_Parses(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("got %d services, want 2", len(got))
 	}
-	if got[0].Name != "api-7-web" || got[0].Replicas != 2 {
+	if got[0].Name != "api-7-web" || got[0].Replicas != 2 || got[0].ProjectID != 7 || got[0].DeploymentNumber != 7 || got[0].ServiceName != "web" {
 		t.Errorf("[0]: %+v", got[0])
 	}
 	if got[1].Name != "api-7-worker" || got[1].Replicas != 1 {
 		t.Errorf("[1]: %+v", got[1])
 	}
 
-	args := r.lastCall().Args
+	args := r.calls[0].Args
 	if !argSequence(args, "--filter", "label=cobalt.project.id=7") {
 		t.Errorf("filter args: %v", args)
+	}
+	if argHas(args, "{{.Labels}}") {
+		t.Errorf("service list uses unsupported Labels formatter: %v", args)
 	}
 }
 

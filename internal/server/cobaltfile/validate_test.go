@@ -177,6 +177,37 @@ func TestValidate_HealthRequiresCommand(t *testing.T) {
 	mustContain(t, err, "health.command")
 }
 
+func TestValidate_ExtraSwarmParamsCannotEscapeProjectOwnership(t *testing.T) {
+	t.Parallel()
+	for _, params := range []string{
+		"--secret source=cobalt-router-2-data-v1,target=token",
+		"--secret=source=cobalt-router-2-control-v1,target=token",
+		"--network cobalt-control",
+		"--mount type=volume,source=cobalt-volume-2-router-state,destination=/stolen",
+		"--label cobalt.project.id=2",
+	} {
+		params := params
+		t.Run(params, func(t *testing.T) {
+			cf := Default()
+			service := cf.Services["web"]
+			service.ExtraSwarmParams = params
+			cf.Services["web"] = service
+			mustContain(t, cf.Validate(), "managed by Cobalt")
+		})
+	}
+}
+
+func TestValidate_ExtraSwarmParamsAllowsResourceLimitsAndHostMapping(t *testing.T) {
+	t.Parallel()
+	cf := Default()
+	service := cf.Services["web"]
+	service.ExtraSwarmParams = "--host host.docker.internal:host-gateway --limit-cpu 2 --limit-memory 2G"
+	cf.Services["web"] = service
+	if err := cf.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
 func TestValidate_CronSchedule(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -281,6 +312,41 @@ func TestValidate_StaticServiceCanReferenceMissingImage(t *testing.T) {
     }`
 	if _, err := Parse([]byte(src)); err != nil {
 		t.Errorf("static-only service should not need image: %v", err)
+	}
+}
+
+func TestValidate_PublicPath(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		value string
+		valid bool
+	}{
+		{name: "directory", value: "dist", valid: true},
+		{name: "nested", value: "public/assets", valid: true},
+		{name: "absolute", value: "/srv/site"},
+		{name: "windows absolute", value: "C:/site"},
+		{name: "windows drive relative", value: "C:site"},
+		{name: "backslash", value: `public\assets`},
+		{name: "nul", value: "public\x00assets"},
+		{name: "parent", value: "../public"},
+		{name: "embedded traversal", value: "dist/../public"},
+		{name: "dot prefix", value: "./dist"},
+		{name: "duplicate slash", value: "public//assets"},
+		{name: "trailing slash", value: "dist/"},
+		{name: "effective dot", value: "dist/.."},
+		{name: "dot", value: "."},
+		{name: "whitespace", value: "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePublicPath(tc.value)
+			if tc.valid && err != nil {
+				t.Fatalf("validatePublicPath(%q): %v", tc.value, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("validatePublicPath(%q) unexpectedly succeeded", tc.value)
+			}
+		})
 	}
 }
 

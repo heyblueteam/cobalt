@@ -14,6 +14,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/projects/{name}", h.RenameProject)
 	mux.HandleFunc("PATCH /api/projects/{name}/source", h.UpdateProjectSource)
 	mux.HandleFunc("DELETE /api/projects/{name}", h.DeleteProject)
+	mux.HandleFunc("GET /api/projects/{name}/route", h.GetProjectRoute)
+	mux.HandleFunc("POST /api/projects/{name}/route/migrate", h.MigrateProjectRoute)
 
 	// Env vars
 	mux.HandleFunc("GET /api/projects/{name}/env", h.ListEnv)

@@ -4,15 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/heyblueteam/cobalt/internal/server/cobaltfile"
-	"github.com/heyblueteam/cobalt/internal/server/store"
+	"github.com/heyblueteam/cobalt/internal/routerproto"
 )
 
 func TestParseHTTPHead(t *testing.T) {
@@ -23,11 +20,12 @@ func TestParseHTTPHead(t *testing.T) {
 		wantParsed bool
 		wantStatus int
 		wantServed string
+		wantRev    int64
 	}{
 		{
 			name:       "nc plaintext 200 with header",
-			raw:        "HTTP/1.1 200 OK\r\nServer: Caddy\r\nX-Cobalt-Deployment: 114\r\nContent-Length: 0\r\n\r\n",
-			wantParsed: true, wantStatus: 200, wantServed: "114",
+			raw:        "HTTP/1.1 200 OK\r\nServer: Caddy\r\nX-Cobalt-Deployment: 114\r\nX-Cobalt-Route-Revision: 23\r\nContent-Length: 0\r\n\r\n",
+			wantParsed: true, wantStatus: 200, wantServed: "114", wantRev: 23,
 		},
 		{
 			name:       "gateway 502 carries no header (dead upstream)",
@@ -41,7 +39,12 @@ func TestParseHTTPHead(t *testing.T) {
 		},
 		{
 			name:       "header name is case-insensitive",
-			raw:        "HTTP/1.1 200 OK\r\nx-cobalt-deployment: 9\r\n\r\n",
+			raw:        "HTTP/1.1 200 OK\r\nx-cobalt-deployment: 9\r\nx-cobalt-route-revision: 7\r\n\r\n",
+			wantParsed: true, wantStatus: 200, wantServed: "9", wantRev: 7,
+		},
+		{
+			name:       "invalid revision is unknown",
+			raw:        "HTTP/1.1 200 OK\r\nX-Cobalt-Deployment: 9\r\nX-Cobalt-Route-Revision: invalid\r\n\r\n",
 			wantParsed: true, wantStatus: 200, wantServed: "9",
 		},
 		{
@@ -81,6 +84,9 @@ func TestParseHTTPHead(t *testing.T) {
 			if res.Served != tc.wantServed {
 				t.Errorf("served: got %q, want %q", res.Served, tc.wantServed)
 			}
+			if res.RouteRevision != tc.wantRev {
+				t.Errorf("revision: got %d, want %d", res.RouteRevision, tc.wantRev)
+			}
 		})
 	}
 }
@@ -101,8 +107,8 @@ func TestIsProbableHostname(t *testing.T) {
 	}
 }
 
-// fakeDataPlaneProber stands in for *docker.Client in waitDataPlaneServing
-// tests. It answers the :80 plaintext path with a canned HTTP response.
+// fakeDataPlaneProber stands in for *docker.Client and answers the :80
+// plaintext path with a canned HTTP response.
 type fakeDataPlaneProber struct {
 	plaintextResp string // written to stdout for the nc path; "" + err => :80 closed
 	plaintextErr  error
@@ -122,15 +128,6 @@ func (f *fakeDataPlaneProber) Exec(_ context.Context, _ string, cmd []string, st
 	return errors.New("unexpected exec command")
 }
 
-type fakeDomainLister struct {
-	domains []string
-	err     error
-}
-
-func (f fakeDomainLister) ListPrimaryDomainsForProject(context.Context, int64) ([]string, error) {
-	return f.domains, f.err
-}
-
 func resp(status, served string) string {
 	head := "HTTP/1.1 " + status + "\r\nServer: Caddy\r\n"
 	if served != "" {
@@ -139,82 +136,17 @@ func resp(status, served string) string {
 	return head + "\r\n"
 }
 
-func TestWaitDataPlaneServing(t *testing.T) {
-	// Shrink the wait; these globals are only ever read by this function and
-	// only when an Orchestrator has a non-nil DataPlaneProber (never in other
-	// tests), so mutating them here is safe.
-	origTimeout, origPoll := dataPlaneVerifyTimeout, dataPlaneVerifyPoll
-	dataPlaneVerifyTimeout, dataPlaneVerifyPoll = 40*time.Millisecond, 5*time.Millisecond
-	t.Cleanup(func() { dataPlaneVerifyTimeout, dataPlaneVerifyPoll = origTimeout, origPoll })
-
-	container := &cobaltfile.Cobaltfile{Services: map[string]cobaltfile.Service{
-		"web": {Type: cobaltfile.TypeContainer, Port: 3000},
-	}}
-	static := &cobaltfile.Cobaltfile{Services: map[string]cobaltfile.Service{
-		"web": {Type: cobaltfile.TypeStatic},
-	}}
-	project := store.Project{ID: 1, Name: "api"}
-	dep := store.Deployment{Number: 5}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	tests := []struct {
-		name      string
-		prober    *fakeDataPlaneProber
-		cf        *cobaltfile.Cobaltfile
-		domains   []string
-		wantErr   bool
-		errSubstr string
-	}{
-		{
-			name:   "router serves new deployment → pass",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("200 OK", "5")},
-			cf:     container, domains: []string{"api.example.com"},
-		},
-		{
-			name:   "router 502s on dead upstream → hard fail (the incident)",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("502 Bad Gateway", "")},
-			cf:     container, domains: []string{"api.example.com"},
-			wantErr: true, errSubstr: "never converged",
-		},
-		{
-			name:   "router still serves old deployment → hard fail",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("200 OK", "3")},
-			cf:     container, domains: []string{"api.example.com"},
-			wantErr: true, errSubstr: "never converged",
-		},
-		{
-			name:   "probe inconclusive (no deployment header) → soft pass",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("200 OK", "")},
-			cf:     container, domains: []string{"api.example.com"},
-		},
-		{
-			name:   "static web type → skipped, no probe",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("502 Bad Gateway", "")},
-			cf:     static, domains: []string{"api.example.com"},
-		},
-		{
-			name:   "no domains → skipped",
-			prober: &fakeDataPlaneProber{plaintextResp: resp("502 Bad Gateway", "")},
-			cf:     container, domains: nil,
-		},
+func TestPublicDataPlaneProber(t *testing.T) {
+	t.Parallel()
+	prober := PublicDataPlaneProber{Prober: &fakeDataPlaneProber{plaintextResp: "HTTP/1.1 204 No Content\r\n" +
+		"X-Cobalt-Deployment: 42\r\n" +
+		"X-Cobalt-Route-Revision: 17\r\n\r\n"}}
+	result, err := prober.Probe(context.Background(), "api.example.com")
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			st := fakeDomainLister{domains: tc.domains}
-			err := waitDataPlaneServing(context.Background(), tc.prober, st, project, dep, tc.cf, log, io.Discard)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("want error, got nil")
-				}
-				if tc.errSubstr != "" && !strings.Contains(err.Error(), tc.errSubstr) {
-					t.Errorf("error %q missing %q", err, tc.errSubstr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("want nil, got %v", err)
-			}
-		})
+	if result.Deployment != "42" || result.RouteRevision != 17 || result.StatusCode != 204 {
+		t.Fatalf("Probe = %+v", result)
 	}
 }
 
@@ -228,6 +160,7 @@ func TestProbeDataPlaneHTTPSFallbackUsesProjectDomainForHostAndSNI(t *testing.T)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		observed <- observation{host: r.Host, sni: r.TLS.ServerName}
 		w.Header().Set("X-Cobalt-Deployment", "403")
+		w.Header().Set(routerproto.RouteRevisionHeader, "19")
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
@@ -240,8 +173,8 @@ func TestProbeDataPlaneHTTPSFallbackUsesProjectDomainForHostAndSNI(t *testing.T)
 	if err != nil {
 		t.Fatalf("probeDataPlaneAt: %v", err)
 	}
-	if result.Status != http.StatusNoContent || result.Served != "403" {
-		t.Fatalf("result = %+v, want status 204 served 403", result)
+	if result.Status != http.StatusNoContent || result.Served != "403" || result.RouteRevision != 19 {
+		t.Fatalf("result = %+v, want status 204 served 403 revision 19", result)
 	}
 	got := <-observed
 	if got.host != "api.blue.app" {

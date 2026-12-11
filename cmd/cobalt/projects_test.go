@@ -298,3 +298,58 @@ func TestProjectsRename(t *testing.T) {
 		t.Errorf("body: got %q, want api-v2", string(api.lastBody))
 	}
 }
+
+func TestProjectsRoute(t *testing.T) {
+	api := newMockAPI()
+	defer api.close()
+	api.respond(&cobaltapi.RouteStatus{
+		ProjectID: 1, Mode: "router", DesiredRevision: 3, ObservedRevision: 3,
+		Active: cobaltapi.RouteTarget{
+			Kind: "http", DeploymentNumber: 7, Host: "api-7-web", Port: 8080,
+		},
+		RouterService: cobaltapi.RouteRouterService{Exists: true, ID: "cobalt-router-1"},
+		Upstream:      "cobalt-router-1:8080",
+		Drains:        []cobaltapi.RouteDrain{},
+	})
+	if err := api.configPath(t); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	oldStdout := output.Stdout
+	output.Stdout = &buf
+	defer func() { output.Stdout = oldStdout }()
+
+	root := newRootCmd()
+	root.SetArgs([]string{"projects", "route", "api"})
+	if err := root.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if api.lastMethod != http.MethodGet || api.lastPath != "/api/projects/api/route" {
+		t.Fatalf("request = %s %s", api.lastMethod, api.lastPath)
+	}
+	if got := buf.String(); !contains(got, "router") || !contains(got, "api-7-web:8080") {
+		t.Fatalf("output = %q", got)
+	}
+}
+
+func TestProjectsMigrateRouting(t *testing.T) {
+	api := newMockAPI()
+	defer api.close()
+	api.respond(&cobaltapi.RouteStatus{
+		ProjectID: 1, Mode: "router", DesiredRevision: 1,
+		Active: cobaltapi.RouteTarget{Kind: "none"},
+		Drains: []cobaltapi.RouteDrain{},
+	})
+	if err := api.configPath(t); err != nil {
+		t.Fatal(err)
+	}
+
+	root := newRootCmd()
+	root.SetArgs([]string{"projects", "migrate-routing", "api"})
+	if err := root.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if api.lastMethod != http.MethodPost || api.lastPath != "/api/projects/api/route/migrate" {
+		t.Fatalf("request = %s %s", api.lastMethod, api.lastPath)
+	}
+}

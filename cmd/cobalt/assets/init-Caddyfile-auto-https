@@ -6,6 +6,7 @@
   admin unix//cobalt/caddy-socket/caddy.sock {
     origins cobalt-caddy
   }
+  persist_config off
   servers :443 {
     name cobalt
   }
